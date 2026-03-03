@@ -1,4 +1,6 @@
 import Foundation
+import CoreGraphics
+import os
 
 enum LGWebOSSocketError: LocalizedError {
     case invalidAddress
@@ -27,6 +29,71 @@ enum LGWebOSSocketError: LocalizedError {
 final class LGWebOSSocketClient {
     typealias JSON = [String: Any]
 
+    private actor SocketTextSendCoordinator {
+        // URLSessionWebSocketTask sends are serialized here so high-frequency
+        // pointer traffic does not interleave unpredictably on the main actor.
+        func send(_ text: String, over task: URLSessionWebSocketTask) async throws {
+            try await task.send(.string(text))
+        }
+    }
+
+    private enum JSONCodec {
+        // JSON encoding/decoding is CPU work only; keep it off the main actor so
+        // connection and pointer state updates stay responsive under load.
+        private static let encodeQueue = DispatchQueue(
+            label: "com.reggieboi.pulseremote.socket.encode",
+            qos: .userInitiated
+        )
+        private static let decodeQueue = DispatchQueue(
+            label: "com.reggieboi.pulseremote.socket.decode",
+            qos: .userInitiated
+        )
+
+        static func encode(_ dictionary: JSON) async throws -> String {
+            try await withCheckedThrowingContinuation { continuation in
+                encodeQueue.async {
+                    do {
+                        let data = try JSONSerialization.data(withJSONObject: dictionary)
+                        guard let text = String(data: data, encoding: .utf8) else {
+                            continuation.resume(throwing: LGWebOSSocketError.invalidResponse)
+                            return
+                        }
+                        continuation.resume(returning: text)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+
+        static func decode(_ message: URLSessionWebSocketTask.Message) async throws -> JSON {
+            try await withCheckedThrowingContinuation { continuation in
+                decodeQueue.async {
+                    do {
+                        let data: Data
+                        switch message {
+                        case let .string(text):
+                            data = Data(text.utf8)
+                        case let .data(binary):
+                            data = binary
+                        @unknown default:
+                            continuation.resume(returning: [:])
+                            return
+                        }
+
+                        guard let json = try JSONSerialization.jsonObject(with: data) as? JSON else {
+                            continuation.resume(throwing: LGWebOSSocketError.invalidResponse)
+                            return
+                        }
+                        continuation.resume(returning: json)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+    }
+
     private struct PendingResponse {
         let continuation: CheckedContinuation<JSON, Error>
         var timeoutTask: Task<Void, Never>?
@@ -34,13 +101,39 @@ final class LGWebOSSocketClient {
 
     var onPairingPrompt: (() -> Void)?
     var onDisconnected: ((String?) -> Void)?
+    var onPointerMetrics: ((TVPointerTransportMetrics) -> Void)?
 
     private let session: URLSession
     private var socketTask: URLSessionWebSocketTask?
     private var pointerSocketTask: URLSessionWebSocketTask?
     private var pointerSocketPath: String?
     private var receiveTask: Task<Void, Never>?
+    private var pointerMoveLoopTask: Task<Void, Never>?
     private var nextRequestNumber = 0
+    private var pendingPointerDelta = CGPoint.zero
+    private var pointerRemainder = CGPoint.zero
+    private var latestPointerInputTimestamp: TimeInterval = 0
+    private var pointerMetricsWindowStartedAt = Date()
+    private var pointerInputEventsInWindow = 0
+    private var pointerSendEventsInWindow = 0
+    private var pointerLatencySamplesInWindow = 0
+    private var pointerLatencyTotalInWindow: TimeInterval = 0
+    private var pointerDroppedEventsInWindow = 0
+    private var pointerDuplicateSendsInWindow = 0
+    private var lastPointerSendUptime: TimeInterval = 0
+    private var lastPointerSentDelta = CGPoint.zero
+    private var hasLoggedPointerInputInSession = false
+    private var isPointerFlushInFlight = false
+    private var hasFreshPointerInput = false
+    private var pointerIdleLoopTicks = 0
+    private let pointerCoalesceInterval: TimeInterval = 1.0 / 60.0
+    private let pointerMicroNudgeInterval: TimeInterval = 1.0 / 30.0
+    private let pointerMicroNudgeThreshold: CGFloat = 0.52
+    private let pointerMetricsWindow: TimeInterval = 2.0
+    private let pointerLoopIdleStopTicks = 36
+    private let pointerLogger = Logger(subsystem: "com.reggieboi.pulseremote", category: "Pointer")
+    private let controlSendCoordinator = SocketTextSendCoordinator()
+    private let pointerSendCoordinator = SocketTextSendCoordinator()
 
     private var registerRequestID: String?
     private var registerContinuation: CheckedContinuation<String, Error>?
@@ -83,16 +176,13 @@ final class LGWebOSSocketClient {
         let clampedTimeout = min(max(timeout, 1.2), 45)
         return try await withCheckedThrowingContinuation { continuation in
             registerContinuation = continuation
-            registerTimeoutTask = Task { @MainActor [weak self] in
+            registerTimeoutTask = Task.detached { [weak self] in
                 let timeoutNanoseconds = UInt64(clampedTimeout * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                guard let self, let pending = self.registerContinuation else { return }
-                self.registerContinuation = nil
-                self.registerTimeoutTask = nil
-                pending.resume(throwing: LGWebOSSocketError.requestTimedOut)
+                await self?.handleRegistrationTimeout()
             }
 
-            Task { @MainActor [weak self] in
+            Task.detached { [weak self] in
                 guard let self else {
                     continuation.resume(throwing: LGWebOSSocketError.notConnected)
                     return
@@ -100,7 +190,7 @@ final class LGWebOSSocketClient {
                 do {
                     try await self.send(dictionary: envelope)
                 } catch {
-                    self.completeRegistration(with: .failure(error))
+                    await self.completeRegistration(with: .failure(error))
                 }
             }
         }
@@ -122,12 +212,10 @@ final class LGWebOSSocketClient {
             }
 
             socketTask.sendPing { error in
-                Task { @MainActor in
-                    finish(error == nil)
-                }
+                finish(error == nil)
             }
 
-            Task { @MainActor in
+            Task {
                 let timeoutNanoseconds = UInt64(clampedTimeout * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: timeoutNanoseconds)
                 finish(false)
@@ -158,11 +246,10 @@ final class LGWebOSSocketClient {
         let clampedTimeout = min(max(timeout, 0.8), 20)
 
         return try await withCheckedThrowingContinuation { continuation in
-            let timeoutTask = Task { @MainActor [weak self] in
+            let timeoutTask = Task.detached { [weak self] in
                 let timeoutNanoseconds = UInt64(clampedTimeout * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                guard let self else { return }
-                self.completePendingResponse(
+                await self?.completePendingResponse(
                     for: requestID,
                     with: .failure(LGWebOSSocketError.requestTimedOut)
                 )
@@ -173,7 +260,7 @@ final class LGWebOSSocketClient {
                 timeoutTask: timeoutTask
             )
 
-            Task { @MainActor [weak self] in
+            Task.detached { [weak self] in
                 guard let self else {
                     continuation.resume(throwing: LGWebOSSocketError.notConnected)
                     return
@@ -181,7 +268,7 @@ final class LGWebOSSocketClient {
                 do {
                     try await self.send(dictionary: envelope)
                 } catch {
-                    self.completePendingResponse(for: requestID, with: .failure(error))
+                    await self.completePendingResponse(for: requestID, with: .failure(error))
                 }
             }
         }
@@ -189,27 +276,80 @@ final class LGWebOSSocketClient {
 
     func sendPointerButton(_ name: String) async throws {
         let payload = "type:button\nname:\(name)\n\n"
+        try await sendPointerMessageWithReconnect(payload)
+    }
 
+    func sendPointerClick() async throws {
+        // Ensure latest movement is delivered before click so tap targets line up with cursor.
+        for _ in 0 ..< 3 where isPointerFlushInFlight {
+            try? await Task.sleep(nanoseconds: 1_500_000)
+        }
+        await flushPendingPointerMove()
+        try? await Task.sleep(nanoseconds: 8_000_000)
+
+        // Use true pointer click first so playback surfaces interpret this as cursor tap
+        // instead of remote "OK/ENTER" focus activation.
+        // Fall back to ENTER for firmware that rejects pointer click payloads.
         do {
-            try await ensurePointerSocketConnected()
-            try await sendPointerMessage(payload)
+            pointerLogger.debug("Pointer click dispatch via type:click")
+            try await sendPointerMessageWithReconnect("type:click\n\n")
         } catch {
-            // Pointer socket endpoints can expire. Recreate once and retry.
-            pointerSocketTask?.cancel(with: .goingAway, reason: nil)
-            pointerSocketTask = nil
-            pointerSocketPath = nil
-            try await ensurePointerSocketConnected()
-            try await sendPointerMessage(payload)
+            pointerLogger.debug("Pointer click fallback via ENTER")
+            try await sendPointerButton("ENTER")
+        }
+    }
+
+    func enqueuePointerMove(dx: Double, dy: Double, inputTimestamp: TimeInterval) {
+        guard dx.isFinite, dy.isFinite else { return }
+        guard abs(dx) > 0.0001 || abs(dy) > 0.0001 else { return }
+
+        if abs(pendingPointerDelta.x) > 0.0001 || abs(pendingPointerDelta.y) > 0.0001 {
+            pointerDroppedEventsInWindow += 1
+        }
+        pendingPointerDelta.x += dx
+        pendingPointerDelta.y += dy
+        latestPointerInputTimestamp = max(latestPointerInputTimestamp, inputTimestamp)
+        pointerInputEventsInWindow += 1
+        hasFreshPointerInput = true
+        if !hasLoggedPointerInputInSession {
+            hasLoggedPointerInputInSession = true
+            pointerLogger.debug("Pointer input stream active")
+        }
+
+        if pointerMoveLoopTask == nil {
+            pointerIdleLoopTicks = 0
+            pointerMoveLoopTask = Task.detached { [weak self] in
+                guard let self else { return }
+                await self.runPointerMoveLoopDriver()
+            }
         }
     }
 
     func disconnect(emitEvent: Bool = true, reason: String? = nil) {
         receiveTask?.cancel()
         receiveTask = nil
+        pointerMoveLoopTask?.cancel()
+        pointerMoveLoopTask = nil
 
         pointerSocketTask?.cancel(with: .goingAway, reason: nil)
         pointerSocketTask = nil
         pointerSocketPath = nil
+        pendingPointerDelta = .zero
+        pointerRemainder = .zero
+        latestPointerInputTimestamp = 0
+        lastPointerSendUptime = 0
+        lastPointerSentDelta = .zero
+        isPointerFlushInFlight = false
+        hasFreshPointerInput = false
+        pointerIdleLoopTicks = 0
+        pointerMetricsWindowStartedAt = Date()
+        pointerInputEventsInWindow = 0
+        pointerSendEventsInWindow = 0
+        pointerLatencySamplesInWindow = 0
+        pointerLatencyTotalInWindow = 0
+        pointerDroppedEventsInWindow = 0
+        pointerDuplicateSendsInWindow = 0
+        hasLoggedPointerInputInSession = false
 
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil
@@ -218,11 +358,13 @@ final class LGWebOSSocketClient {
             registerContinuation = nil
             registerTimeoutTask?.cancel()
             registerTimeoutTask = nil
-            pendingRegister.resume(
-                throwing: LGWebOSSocketError.registrationFailed(
-                    reason ?? "Pairing ended before completion."
-                )
-            )
+            if let reason, !reason.isEmpty {
+                pendingRegister.resume(throwing: LGWebOSSocketError.registrationFailed(reason))
+            } else {
+                // Internal reconnect/endpoint fallback can cancel a stale registration handshake.
+                // Treat as cancellation so callers can retry without surfacing a hard failure.
+                pendingRegister.resume(throwing: CancellationError())
+            }
         }
         registerRequestID = nil
         hasAnnouncedPairingPrompt = false
@@ -245,12 +387,8 @@ final class LGWebOSSocketClient {
             throw LGWebOSSocketError.notConnected
         }
 
-        let data = try JSONSerialization.data(withJSONObject: dictionary)
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw LGWebOSSocketError.invalidResponse
-        }
-
-        try await socketTask.send(.string(text))
+        let text = try await JSONCodec.encode(dictionary)
+        try await controlSendCoordinator.send(text, over: socketTask)
     }
 
     private func ensurePointerSocketConnected() async throws {
@@ -276,29 +414,214 @@ final class LGWebOSSocketClient {
         }
     }
 
+    private func runPointerMoveLoopDriver() async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: UInt64(pointerCoalesceInterval * 1_000_000_000))
+            } catch {
+                break
+            }
+            let shouldContinue = await processPointerLoopTick()
+            guard shouldContinue else { return }
+        }
+    }
+
+    private func processPointerLoopTick() async -> Bool {
+        await flushPendingPointerMove()
+        maybeLogPointerMetrics()
+
+        let isIdle = !hasFreshPointerInput
+            && abs(pendingPointerDelta.x) < 0.0001
+            && abs(pendingPointerDelta.y) < 0.0001
+            && abs(pointerRemainder.x) < 0.0001
+            && abs(pointerRemainder.y) < 0.0001
+        if isIdle {
+            pointerIdleLoopTicks += 1
+            if pointerIdleLoopTicks >= pointerLoopIdleStopTicks {
+                pointerMoveLoopTask = nil
+                return false
+            }
+        } else {
+            pointerIdleLoopTicks = 0
+        }
+        return true
+    }
+
+    private func flushPendingPointerMove() async {
+        guard !isPointerFlushInFlight else { return }
+        isPointerFlushInFlight = true
+        defer { isPointerFlushInFlight = false }
+
+        let totalX = pendingPointerDelta.x + pointerRemainder.x
+        let totalY = pendingPointerDelta.y + pointerRemainder.y
+        pendingPointerDelta = .zero
+
+        let roundedX = totalX.rounded(.toNearestOrAwayFromZero)
+        let roundedY = totalY.rounded(.toNearestOrAwayFromZero)
+
+        var dx = Int(roundedX)
+        var dy = Int(roundedY)
+
+        // Prevent tiny, slow drags from feeling "stuck" due to integer quantization.
+        // If there is meaningful accumulated movement but it rounds to zero for too long,
+        // emit a 1px nudge on the dominant axis to keep cursor motion continuous.
+        if dx == 0, dy == 0 {
+            let now = ProcessInfo.processInfo.systemUptime
+            let sinceLastSend = now - lastPointerSendUptime
+            if hasFreshPointerInput,
+               sinceLastSend >= pointerMicroNudgeInterval,
+               (abs(totalX) >= pointerMicroNudgeThreshold || abs(totalY) >= pointerMicroNudgeThreshold) {
+                if abs(totalX) >= abs(totalY) {
+                    dx = totalX >= 0 ? 1 : -1
+                } else {
+                    dy = totalY >= 0 ? 1 : -1
+                }
+            } else {
+                pointerRemainder = CGPoint(x: totalX, y: totalY)
+                return
+            }
+        }
+
+        // Micro nudges must not leave a remainder that flips sign on the next frame,
+        // otherwise the cursor can jitter back and forth with no fresh input.
+        if abs(dx) == 1 || abs(dy) == 1,
+           abs(totalX) < 1,
+           abs(totalY) < 1 {
+            pointerRemainder = .zero
+        } else {
+            pointerRemainder = CGPoint(
+                x: totalX - CGFloat(dx),
+                y: totalY - CGFloat(dy)
+            )
+        }
+
+        if dx == Int(lastPointerSentDelta.x),
+           dy == Int(lastPointerSentDelta.y),
+           !hasFreshPointerInput {
+            pointerDuplicateSendsInWindow += 1
+            return
+        }
+
+        do {
+            try await sendPointerMove(dx: dx, dy: dy)
+            lastPointerSendUptime = ProcessInfo.processInfo.systemUptime
+            pointerSendEventsInWindow += 1
+            lastPointerSentDelta = CGPoint(x: dx, y: dy)
+            hasFreshPointerInput = false
+            if latestPointerInputTimestamp > 0 {
+                let delay = max(0, ProcessInfo.processInfo.systemUptime - latestPointerInputTimestamp)
+                pointerLatencyTotalInWindow += delay
+                pointerLatencySamplesInWindow += 1
+            }
+        } catch {
+            // Pointer movement is best-effort: avoid blocking UI input due to transient socket churn.
+            pointerLogger.debug("Pointer send dropped: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func sendPointerMove(dx: Int, dy: Int) async throws {
+        let payload = "type:move\ndx:\(dx)\ndy:\(dy)\n\n"
+
+        do {
+            try await ensurePointerSocketConnected()
+            try await sendPointerMessage(payload)
+        } catch {
+            // Pointer socket paths can expire. Re-create once and retry.
+            pointerSocketTask?.cancel(with: .goingAway, reason: nil)
+            pointerSocketTask = nil
+            pointerSocketPath = nil
+            try await ensurePointerSocketConnected()
+            try await sendPointerMessage(payload)
+        }
+    }
+
+    private func maybeLogPointerMetrics() {
+        let elapsed = Date().timeIntervalSince(pointerMetricsWindowStartedAt)
+        guard elapsed >= pointerMetricsWindow else { return }
+
+        let inputPerSecond = Double(pointerInputEventsInWindow) / elapsed
+        let sendPerSecond = Double(pointerSendEventsInWindow) / elapsed
+        let averageDelayMs: Double
+        if pointerLatencySamplesInWindow > 0 {
+            averageDelayMs = (pointerLatencyTotalInWindow / Double(pointerLatencySamplesInWindow)) * 1_000
+        } else {
+            averageDelayMs = 0
+        }
+
+        let storming = inputPerSecond > 240 || sendPerSecond > 90
+
+        let formatted = String(
+            format: "Pointer perf input_eps=%.1f send_eps=%.1f avg_delay_ms=%.1f dropped=%d dup=%d",
+            inputPerSecond,
+            sendPerSecond,
+            averageDelayMs,
+            pointerDroppedEventsInWindow,
+            pointerDuplicateSendsInWindow
+        )
+        pointerLogger.debug("\(formatted, privacy: .public)")
+        if storming {
+            pointerLogger.debug("Pointer transport storm warning")
+        }
+
+        onPointerMetrics?(
+            TVPointerTransportMetrics(
+                inputPerSecond: inputPerSecond,
+                sendPerSecond: sendPerSecond,
+                averageDelayMs: averageDelayMs,
+                droppedMoveEvents: pointerDroppedEventsInWindow,
+                duplicateMoveEvents: pointerDuplicateSendsInWindow,
+                isEventStorming: storming
+            )
+        )
+
+        pointerMetricsWindowStartedAt = Date()
+        pointerInputEventsInWindow = 0
+        pointerSendEventsInWindow = 0
+        pointerLatencySamplesInWindow = 0
+        pointerLatencyTotalInWindow = 0
+        pointerDroppedEventsInWindow = 0
+        pointerDuplicateSendsInWindow = 0
+    }
+
+    private func sendPointerMessageWithReconnect(_ message: String) async throws {
+        do {
+            try await ensurePointerSocketConnected()
+            try await sendPointerMessage(message)
+        } catch {
+            // Pointer socket endpoints can expire. Recreate once and retry.
+            pointerSocketTask?.cancel(with: .goingAway, reason: nil)
+            pointerSocketTask = nil
+            pointerSocketPath = nil
+            try await ensurePointerSocketConnected()
+            try await sendPointerMessage(message)
+        }
+    }
+
     private func sendPointerMessage(_ message: String) async throws {
         guard let pointerSocketTask else {
             throw LGWebOSSocketError.notConnected
         }
-        try await pointerSocketTask.send(.string(message))
+        try await pointerSendCoordinator.send(message, over: pointerSocketTask)
     }
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
         receiveTask?.cancel()
-        receiveTask = Task { @MainActor [weak self] in
+        receiveTask = Task.detached { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
                 do {
                     let message = try await task.receive()
-                    try self.processIncoming(message)
+                    let json = try await Self.JSONCodec.decode(message)
+                    await self.processIncoming(json)
                 } catch {
                     // Ignore stale receive loops from previously cancelled sockets.
-                    guard self.socketTask === task else { return }
+                    let isCurrentTask = await self.isCurrentSocketTask(task)
+                    guard isCurrentTask else { return }
 
                     if Self.isCancellation(error) || Task.isCancelled {
-                        self.disconnect(emitEvent: false)
+                        await self.disconnect(emitEvent: false)
                     } else {
-                        self.disconnect(emitEvent: true, reason: error.localizedDescription)
+                        await self.disconnect(emitEvent: true, reason: error.localizedDescription)
                     }
                     return
                 }
@@ -306,7 +629,7 @@ final class LGWebOSSocketClient {
         }
     }
 
-    private static func isCancellation(_ error: Error) -> Bool {
+    nonisolated private static func isCancellation(_ error: Error) -> Bool {
         if error is CancellationError {
             return true
         }
@@ -320,21 +643,11 @@ final class LGWebOSSocketClient {
         return text.contains("cancelled") || text.contains("canceled")
     }
 
-    private func processIncoming(_ message: URLSessionWebSocketTask.Message) throws {
-        let data: Data
-        switch message {
-        case let .string(text):
-            data = Data(text.utf8)
-        case let .data(binary):
-            data = binary
-        @unknown default:
-            return
-        }
+    private func isCurrentSocketTask(_ task: URLSessionWebSocketTask) -> Bool {
+        socketTask === task
+    }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? JSON else {
-            throw LGWebOSSocketError.invalidResponse
-        }
-
+    private func processIncoming(_ json: JSON) {
         let id = json["id"] as? String
         let type = json["type"] as? String ?? ""
 
@@ -396,6 +709,14 @@ final class LGWebOSSocketClient {
         registerTimeoutTask?.cancel()
         registerTimeoutTask = nil
         continuation.resume(with: result)
+    }
+
+    private func handleRegistrationTimeout() {
+        guard let pending = registerContinuation else { return }
+        registerContinuation = nil
+        registerTimeoutTask?.cancel()
+        registerTimeoutTask = nil
+        pending.resume(throwing: LGWebOSSocketError.requestTimedOut)
     }
 
     private func errorMessage(from json: JSON) -> String {
