@@ -121,6 +121,7 @@ final class LGWebOSSocketClient {
     private var pointerDroppedEventsInWindow = 0
     private var pointerDuplicateSendsInWindow = 0
     private var lastPointerSendUptime: TimeInterval = 0
+    private var pointerSocketOpenedUptime: TimeInterval = 0
     private var lastPointerSentDelta = CGPoint.zero
     private var hasLoggedPointerInputInSession = false
     private var isPointerFlushInFlight = false
@@ -131,6 +132,8 @@ final class LGWebOSSocketClient {
     private let pointerMicroNudgeThreshold: CGFloat = 0.52
     private let pointerMetricsWindow: TimeInterval = 2.0
     private let pointerLoopIdleStopTicks = 36
+    private let pointerSocketInactivityRefreshInterval: TimeInterval = 20.0
+    private let pointerSocketMaxLifetime: TimeInterval = 9 * 60.0
     private let pointerLogger = Logger(subsystem: "com.reggieboi.pulseremote", category: "Pointer")
     private let controlSendCoordinator = SocketTextSendCoordinator()
     private let pointerSendCoordinator = SocketTextSendCoordinator()
@@ -334,6 +337,7 @@ final class LGWebOSSocketClient {
         pointerSocketTask?.cancel(with: .goingAway, reason: nil)
         pointerSocketTask = nil
         pointerSocketPath = nil
+        pointerSocketOpenedUptime = 0
         pendingPointerDelta = .zero
         pointerRemainder = .zero
         latestPointerInputTimestamp = 0
@@ -396,6 +400,8 @@ final class LGWebOSSocketClient {
             throw LGWebOSSocketError.notConnected
         }
 
+        refreshPointerSocketIfNeeded()
+
         if pointerSocketTask == nil {
             let response = try await request(uri: "ssap://com.webos.service.networkinput/getPointerInputSocket")
             guard
@@ -410,6 +416,7 @@ final class LGWebOSSocketClient {
             let task = session.webSocketTask(with: pointerURL)
             pointerSocketTask = task
             pointerSocketPath = socketPath
+            pointerSocketOpenedUptime = ProcessInfo.processInfo.systemUptime
             task.resume()
         }
     }
@@ -530,9 +537,33 @@ final class LGWebOSSocketClient {
             pointerSocketTask?.cancel(with: .goingAway, reason: nil)
             pointerSocketTask = nil
             pointerSocketPath = nil
+            pointerSocketOpenedUptime = 0
             try await ensurePointerSocketConnected()
             try await sendPointerMessage(payload)
         }
+    }
+
+    /// webOS pointer sockets can silently expire while the control socket stays alive.
+    /// Recycle stale pointer sockets before sending so cursor movement remains reliable
+    /// after long idle periods without forcing a full TV reconnect.
+    private func refreshPointerSocketIfNeeded() {
+        guard pointerSocketTask != nil else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let socketAge = pointerSocketOpenedUptime > 0 ? now - pointerSocketOpenedUptime : 0
+        let idleFor = lastPointerSendUptime > 0 ? now - lastPointerSendUptime : socketAge
+
+        guard idleFor >= pointerSocketInactivityRefreshInterval || socketAge >= pointerSocketMaxLifetime else {
+            return
+        }
+
+        pointerLogger.debug(
+            "Recycling stale pointer socket idle=\(idleFor, format: .fixed(precision: 1))s age=\(socketAge, format: .fixed(precision: 1))s"
+        )
+        pointerSocketTask?.cancel(with: .goingAway, reason: nil)
+        pointerSocketTask = nil
+        pointerSocketPath = nil
+        pointerSocketOpenedUptime = 0
     }
 
     private func maybeLogPointerMetrics() {
@@ -592,6 +623,7 @@ final class LGWebOSSocketClient {
             pointerSocketTask?.cancel(with: .goingAway, reason: nil)
             pointerSocketTask = nil
             pointerSocketPath = nil
+            pointerSocketOpenedUptime = 0
             try await ensurePointerSocketConnected()
             try await sendPointerMessage(message)
         }
