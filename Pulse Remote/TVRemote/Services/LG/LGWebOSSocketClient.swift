@@ -134,6 +134,8 @@ final class LGWebOSSocketClient {
     private let pointerLoopIdleStopTicks = 36
     private let pointerSocketInactivityRefreshInterval: TimeInterval = 20.0
     private let pointerSocketMaxLifetime: TimeInterval = 9 * 60.0
+    private let controlSendTimeout: TimeInterval = 1.8
+    private let pointerSendTimeout: TimeInterval = 1.1
     private let pointerLogger = Logger(subsystem: "com.reggieboi.pulseremote", category: "Pointer")
     private let controlSendCoordinator = SocketTextSendCoordinator()
     private let pointerSendCoordinator = SocketTextSendCoordinator()
@@ -392,7 +394,12 @@ final class LGWebOSSocketClient {
         }
 
         let text = try await JSONCodec.encode(dictionary)
-        try await controlSendCoordinator.send(text, over: socketTask)
+        try await sendTextWithTimeout(
+            text,
+            over: socketTask,
+            coordinator: controlSendCoordinator,
+            timeout: controlSendTimeout
+        )
     }
 
     private func ensurePointerSocketConnected() async throws {
@@ -643,7 +650,34 @@ final class LGWebOSSocketClient {
         guard let pointerSocketTask else {
             throw LGWebOSSocketError.notConnected
         }
-        try await pointerSendCoordinator.send(message, over: pointerSocketTask)
+        try await sendTextWithTimeout(
+            message,
+            over: pointerSocketTask,
+            coordinator: pointerSendCoordinator,
+            timeout: pointerSendTimeout
+        )
+    }
+
+    private func sendTextWithTimeout(
+        _ text: String,
+        over task: URLSessionWebSocketTask,
+        coordinator: SocketTextSendCoordinator,
+        timeout: TimeInterval
+    ) async throws {
+        let timeoutNanoseconds = UInt64(max(0.2, timeout) * 1_000_000_000)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await coordinator.send(text, over: task)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                throw LGWebOSSocketError.requestTimedOut
+            }
+
+            let first = try await group.next() ?? ()
+            _ = first
+            group.cancelAll()
+        }
     }
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
