@@ -30,7 +30,7 @@ struct PremiumPaywallView: View {
     }
 
     private var headerCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             Text(viewModel.premiumPaywallHeadline)
                 .font(.system(size: 20, weight: .heavy, design: .rounded))
                 .foregroundStyle(RemoteTheme.textPrimary)
@@ -38,25 +38,6 @@ struct PremiumPaywallView: View {
             Text(viewModel.premiumPaywallBodyText)
                 .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .foregroundStyle(RemoteTheme.textSecondary)
-
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles.tv.fill")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(RemoteTheme.accentSoft)
-                Text("Pro Anchor: Unlimited Smart Scenes")
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .foregroundStyle(RemoteTheme.textPrimary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(RemoteTheme.accent.opacity(0.14))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(RemoteTheme.stroke, lineWidth: 1)
-                    )
-            )
 
             HStack(spacing: 8) {
                 Text(viewModel.premiumPaywallContextBadge)
@@ -75,10 +56,36 @@ struct PremiumPaywallView: View {
                     .padding(.vertical, 6)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(RemoteTheme.accent.opacity(0.20))
+                            .fill(premiumStatusBadgeFill)
                     )
-                    .foregroundStyle(RemoteTheme.accentSoft)
+                    .foregroundStyle(premiumStatusBadgeText)
             }
+
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "sparkles.tv.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(RemoteTheme.accentSoft)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(viewModel.premiumAnchorTitle)
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .foregroundStyle(RemoteTheme.textPrimary)
+                    Text(viewModel.premiumAnchorDetail)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(RemoteTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(11)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(RemoteTheme.accent.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(RemoteTheme.stroke, lineWidth: 1)
+                    )
+            )
         }
         .padding(16)
         .background(cardBackground)
@@ -86,28 +93,28 @@ struct PremiumPaywallView: View {
 
     private var featuresCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Includes")
+            Text("What Pro Unlocks")
                 .font(.system(size: 14, weight: .bold, design: .rounded))
                 .foregroundStyle(RemoteTheme.textPrimary)
 
-            ForEach(TVPremiumFeature.allCases, id: \.self) { feature in
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(RemoteTheme.accentSoft)
+            ForEach(viewModel.premiumHighlights) { feature in
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: feature.iconSystemName)
+                        .foregroundStyle(feature.id == "anchor" ? RemoteTheme.accentSoft : RemoteTheme.textSecondary)
                         .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 18, alignment: .center)
 
-                    Text(feature.title)
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundStyle(RemoteTheme.textPrimary)
-
-                    Spacer(minLength: 0)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(feature.title)
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundStyle(RemoteTheme.textPrimary)
+                        Text(feature.detail)
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(RemoteTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
-
-            Text("Growth Funnel: \(viewModel.growthFunnelSummary)")
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(RemoteTheme.textSecondary)
-                .padding(.top, 2)
         }
         .padding(16)
         .background(cardBackground)
@@ -214,6 +221,10 @@ struct PremiumPaywallView: View {
 
     private var actionCard: some View {
         VStack(alignment: .leading, spacing: 10) {
+            Text(viewModel.premiumSimpleModeGuaranteeText)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(RemoteTheme.textSecondary)
+
             if let premiumStatusMessage = viewModel.premiumStatusMessage {
                 Text(premiumStatusMessage)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -229,10 +240,10 @@ struct PremiumPaywallView: View {
                             .progressViewStyle(.circular)
                         Text("Processing...")
                     }
-                    .font(.system(size: 14, weight: .bold, design: .rounded))
-                    .frame(maxWidth: .infinity, minHeight: 46)
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .frame(maxWidth: .infinity, minHeight: 46)
                 } else {
-                    Text(viewModel.premiumSnapshot.tier == .pro ? "Pro Active" : "Choose Recommended Plan")
+                    Text(viewModel.premiumSnapshot.tier == .pro ? "Pro Active" : "Start Pro")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                         .frame(maxWidth: .infinity, minHeight: 46)
                 }
@@ -283,5 +294,17 @@ struct PremiumPaywallView: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(RemoteTheme.stroke, lineWidth: 1)
             )
+    }
+
+    private var premiumStatusBadgeFill: Color {
+        viewModel.premiumSnapshot.tier == .pro
+            ? Color.green.opacity(0.22)
+            : RemoteTheme.cardStrong.opacity(0.72)
+    }
+
+    private var premiumStatusBadgeText: Color {
+        viewModel.premiumSnapshot.tier == .pro
+            ? Color.green.opacity(0.95)
+            : RemoteTheme.textSecondary
     }
 }

@@ -6,6 +6,60 @@ import Speech
 import AVFoundation
 import UIKit
 
+enum TVFixMyTVStepID: Int, CaseIterable, Codable, Hashable, Identifiable {
+    case localNetwork
+    case rescan
+    case manualIPReachability
+    case pairingRetry
+    case diagnosticsExport
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .localNetwork:
+            return "Confirm Local Network"
+        case .rescan:
+            return "Re-scan for TVs"
+        case .manualIPReachability:
+            return "Validate TV IP Reachability"
+        case .pairingRetry:
+            return "Retry Pairing + Connect"
+        case .diagnosticsExport:
+            return "Prepare Diagnostics Export"
+        }
+    }
+
+    var defaultMessage: String {
+        switch self {
+        case .localNetwork:
+            return "Waiting to validate iPhone Wi-Fi + local network access."
+        case .rescan:
+            return "Waiting to scan for nearby LG TVs."
+        case .manualIPReachability:
+            return "Waiting to probe port 3000/3001."
+        case .pairingRetry:
+            return "Waiting to attempt reconnect + pairing."
+        case .diagnosticsExport:
+            return "Waiting to prepare a shareable diagnostics snapshot."
+        }
+    }
+}
+
+enum TVFixMyTVStepState: String, Codable {
+    case pending
+    case running
+    case success
+    case failed
+    case skipped
+}
+
+struct TVFixMyTVStepProgress: Identifiable, Codable, Hashable {
+    let id: TVFixMyTVStepID
+    var state: TVFixMyTVStepState
+    var message: String
+}
+
 @MainActor
 final class TVRemoteAppViewModel: ObservableObject {
     @Published private(set) var discoveredDevices: [TVDevice] = []
@@ -23,6 +77,11 @@ final class TVRemoteAppViewModel: ObservableObject {
     @Published private(set) var volumeLevel: Double = 50
     @Published private(set) var nowPlayingState: TVNowPlayingState?
     @Published private(set) var nowWatchingHistory: [TVWatchHistoryEntry] = []
+    @Published private(set) var continueWatchingItems: [ContinueWatchingItem] = []
+    @Published private(set) var appContextState: TVAppContextState = .empty
+    @Published private(set) var livePreviewState: LivePreviewState = .disconnected
+    @Published private(set) var deviceStateSnapshot: DeviceStateSnapshot = .empty
+    @Published private(set) var connectionRecoveryStatus: ConnectionRecoveryStatus = .idle
     @Published private(set) var voiceTranscript = ""
     @Published private(set) var voiceStatusMessage = "Tap Talk, speak, then send text to TV."
     @Published private(set) var isVoiceListening = false
@@ -36,12 +95,18 @@ final class TVRemoteAppViewModel: ObservableObject {
     @Published private(set) var plexMetadataStatusMessage: String?
     @Published private(set) var diagnosticsStatusMessage: String?
     @Published private(set) var fixMyTVStatusMessage: String?
+    @Published private(set) var fixMyTVWhatChangedHint: String?
+    @Published var isFixMyTVGuidePresented = false
+    @Published private(set) var fixMyTVWorkflowSteps: [TVFixMyTVStepProgress] = TVFixMyTVStepID.allCases.map {
+        TVFixMyTVStepProgress(id: $0, state: .pending, message: $0.defaultMessage)
+    }
     @Published private(set) var isProbingManualIP = false
     @Published private(set) var quickLaunchApps: [TVAppShortcut] = TVAppShortcut.lgDefaults
     @Published private(set) var inputSources: [TVInputSource] = TVInputSource.lgDefaults
     @Published private(set) var favoriteQuickLaunchIDs: [String] = []
     @Published private(set) var smartScenes: [TVSmartScene] = []
     @Published private(set) var sceneStatusMessage: String?
+    @Published private(set) var isRunningSmartScene = false
     @Published private(set) var sceneDraftMessage: String?
     @Published var isSceneComposerPresented = false
     @Published var sceneDraftName = "TV Night"
@@ -88,6 +153,19 @@ final class TVRemoteAppViewModel: ObservableObject {
     @Published var powerSetupLGConnectAppsEnabled = false
     @Published var powerSetupMobileTVOnEnabled = false
     @Published var powerSetupQuickStartEnabled = false
+    @Published private(set) var phoneButtonsTVVolumeEnabled = false
+    @Published var isPhoneButtonsTVVolumePromptPresented = false
+    @Published private(set) var phoneButtonsTVVolumeToastMessage: String?
+    @Published private(set) var selectedAppProfile = AppProfileSelection.auto
+    @Published private(set) var selectedAppMacroTiming = AppMacroTiming.normal
+    @Published private(set) var selectedTrackpadProfile = TrackpadCursorProfile.balanced
+    @Published private(set) var smartPlaybackControlEnabled = true
+    @Published private(set) var isRunningAppProfileMacro = false
+    @Published private(set) var appMode: TVAppMode = .simple
+    @Published private(set) var developerModeEnabled = false
+    @Published private(set) var optimisticCommandKeys: Set<String> = []
+    @Published private(set) var pointerInputMetrics: TVPointerInputMetrics = .empty
+    @Published private(set) var pointerTransportMetrics: TVPointerTransportMetrics = .empty
 
     private let controller: TVController
     private let defaults: UserDefaults
@@ -114,10 +192,31 @@ final class TVRemoteAppViewModel: ObservableObject {
     private let powerSetupLGConnectKey = "tvremote.power_setup.lg_connect_apps.v1"
     private let powerSetupMobileTVOnKey = "tvremote.power_setup.mobile_tv_on.v1"
     private let powerSetupQuickStartKey = "tvremote.power_setup.quick_start.v1"
+    private let phoneButtonsTVVolumeEnabledKey = "phoneButtonsTVVolumeEnabled"
+    private let phoneButtonsTVVolumePromptShownKey = "phoneButtonsTVVolumePromptShown"
+    private let phoneButtonsTVVolumeToastShownKey = "phoneButtonsTVVolumeToastShown"
+    private let selectedAppProfileKey = "tvremote.app_profile.selected.v1"
+    private let selectedAppMacroTimingKey = "tvremote.app_profile.macro_timing.v1"
+    private let selectedTrackpadProfileKey = "tvremote.trackpad.profile.v1"
+    private let smartPlaybackControlEnabledKey = "tvremote.playback.smart_control.enabled.v1"
+    private let appModeKey = "tvremote.app_mode.v1"
+    private let developerModeEnabledKey = "tvremote.developer_mode.enabled.v1"
+    private let volumeButtonInterceptor = VolumeButtonInterceptor()
+    private let appProfileManager = AppProfileManager()
+    private let appMacroEngine = AppMacroEngine()
+    private let appContextManager = AppContextManager()
+    private let continueWatchingManager: ContinueWatchingManager
+    private let scrubEngine = ScrubEngine()
+    private let deviceStateManager = DeviceStateManager()
+    private let livePreviewManager = LivePreviewManager()
+    private let hapticManager = HapticManager()
+    private let gestureControlEngine = GestureControlEngine()
+    private let connectionRecoveryService = ConnectionRecoveryService()
     private var volumeSetTask: Task<Void, Never>?
     private var volumeRefreshTask: Task<Void, Never>?
     private var nowPlayingPollTask: Task<Void, Never>?
     private var wakeReconnectTask: Task<Void, Never>?
+    private var smartSceneRunTask: Task<Void, Never>?
     private var automationTimer: Timer?
     private var reliabilityWatchdogTask: Task<Void, Never>?
     private var pendingVolumeLevel: Int?
@@ -127,11 +226,16 @@ final class TVRemoteAppViewModel: ObservableObject {
     private var isDiscoveryAttemptInFlight = false
     private var isFixWorkflowRunning = false
     private var isAutoReconnectTrackingActive = false
+    private var phoneButtonsToastTask: Task<Void, Never>?
+    private var isAppActiveInForeground = false
+    private var activeAppMacroRunID: UUID?
     private var speechRecognizer = SFSpeechRecognizer(locale: Locale.current)
     private let audioEngine = AVAudioEngine()
     private var speechRecognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var speechRecognitionTask: SFSpeechRecognitionTask?
     private var inFlightContinuousCommandKeys: Set<String> = []
+    private var pendingContinuousCommands: [String: TVCommand] = [:]
+    private var optimisticCommandClearTasks: [String: Task<Void, Never>] = [:]
     private var lastCommandDispatchAt: Date = .distantPast
     private var isHealthCheckInFlight = false
     private var hasActivePaywallPresentation = false
@@ -140,6 +244,7 @@ final class TVRemoteAppViewModel: ObservableObject {
     private var aiPatternStats: [String: AIPatternStat] = [:]
     private var dismissedAIPatternSignatures: Set<String> = []
     private var manualNowPlayingTitlesByKey: [String: String] = [:]
+    private var activeSmartSceneID: UUID?
 
     static let smartSceneIconChoices: [String] = [
         "sparkles.tv.fill",
@@ -161,9 +266,15 @@ final class TVRemoteAppViewModel: ObservableObject {
         case open
     }
 
+    private enum PhoneButtonsPromptTrigger {
+        case connected
+        case onScreenVolume
+    }
+
     init(controller: TVController, defaults: UserDefaults = .standard) {
         self.controller = controller
         self.defaults = defaults
+        continueWatchingManager = ContinueWatchingManager(defaults: defaults)
         analyticsTracker = TVAnalyticsTracker(
             defaults: defaults,
             storageKey: "tvremote.analytics.events.v1"
@@ -174,6 +285,9 @@ final class TVRemoteAppViewModel: ObservableObject {
             defaults: defaults,
             storageKey: "tvremote.reliability.events.v1"
         )
+        controller.onPointerTransportMetrics = { [weak self] metrics in
+            self?.pointerTransportMetrics = metrics
+        }
         knownDevices = controller.knownDevices
         reliabilitySnapshot = reliabilityTracker.snapshot()
         growthSnapshot = analyticsTracker.snapshot()
@@ -183,6 +297,7 @@ final class TVRemoteAppViewModel: ObservableObject {
         favoriteQuickLaunchIDs = favoriteQuickLaunchIDs.filter { seenFavoriteIDs.insert($0).inserted }
         syncFavoriteQuickLaunchSelection()
         loadWatchingHistory()
+        continueWatchingItems = continueWatchingManager.load()
         loadManualNowPlayingTitles()
         loadSmartScenes()
         loadVoiceMacros()
@@ -196,9 +311,19 @@ final class TVRemoteAppViewModel: ObservableObject {
         bindController()
         loadAdvancedSettingsState()
         loadPowerSetupChecklistState()
+        loadPhoneButtonsVolumeSettings()
+        loadAppProfileSettings()
+        loadTrackpadSettings()
+        loadSmartPlaybackControlSetting()
+        loadAppModeSetting()
+        loadDeveloperModeSetting()
+        isAppActiveInForeground = UIApplication.shared.applicationState == .active
+        configureVolumeButtonInterceptor()
+        updateVolumeButtonInterceptionState()
         syncWakeMACDraft()
         syncPlexMetadataDraft()
         refreshDiagnostics()
+        refreshSharedExperienceState()
         premiumBillingService.onEntitlementsChanged = { [weak self] productIDs in
             guard let self else { return }
             _ = self.premiumAccessStore.syncEntitlements(productIDs: productIDs)
@@ -212,9 +337,13 @@ final class TVRemoteAppViewModel: ObservableObject {
         volumeRefreshTask?.cancel()
         nowPlayingPollTask?.cancel()
         wakeReconnectTask?.cancel()
+        smartSceneRunTask?.cancel()
         automationTimer?.invalidate()
         reliabilityWatchdogTask?.cancel()
         discoveryOutcomeTask?.cancel()
+        phoneButtonsToastTask?.cancel()
+        optimisticCommandClearTasks.values.forEach { $0.cancel() }
+        optimisticCommandClearTasks.removeAll()
         pathMonitor.cancel()
     }
 
@@ -244,6 +373,39 @@ final class TVRemoteAppViewModel: ObservableObject {
             return "Waking TV..."
         }
         return connectionState.shortLabel
+    }
+
+    var connectionWhatChangedHint: String? {
+        if isWakeReconnectInProgress {
+            return "TV is waking from sleep. This usually takes 10-20 seconds."
+        }
+
+        if networkCheckNeedsAttention {
+            return "Wi-Fi path changed or is unavailable on this iPhone."
+        }
+
+        switch connectionState {
+        case .pairing:
+            return "Approve the pairing prompt on your TV screen to continue."
+        case .reconnecting:
+            return "Likely a temporary Wi-Fi drop. Pulse is reconnecting automatically."
+        case let .failed(message):
+            return Self.connectionChangeHint(forFailureMessage: message)
+        default:
+            return nil
+        }
+    }
+
+    var fixMyTVCompletedStepCount: Int {
+        fixMyTVWorkflowSteps.filter { $0.state != .pending && $0.state != .running }.count
+    }
+
+    var fixMyTVStepCount: Int {
+        fixMyTVWorkflowSteps.count
+    }
+
+    var isFixMyTVWorkflowRunning: Bool {
+        isFixWorkflowRunning
     }
 
     var supportsControls: Bool {
@@ -349,6 +511,36 @@ final class TVRemoteAppViewModel: ObservableObject {
         nowPlayingConfidence.label
     }
 
+    /// Best-effort global heuristic for playback-first surfaces where accidental taps are costly.
+    /// Used by cursor input gating to require more intentional click dwell.
+    var pointerPlaybackLikelyActive: Bool {
+        guard smartPlaybackControlEnabled else { return false }
+        guard let state = effectiveNowPlayingState else { return false }
+
+        if state.source == .media {
+            return true
+        }
+
+        let context = "\(state.appName) \(state.appID ?? "")".lowercased()
+        let playbackIndicators = [
+            "youtube",
+            "ytv",
+            "netflix",
+            "prime",
+            "hulu",
+            "disney",
+            "apple.tv",
+            "max",
+            "peacock",
+            "paramount",
+            "plex",
+            "jellyfin",
+            "roku",
+            "tubi"
+        ]
+        return playbackIndicators.contains { context.contains($0) }
+    }
+
     var shouldShowNowPlayingManualCapture: Bool {
         guard supportsControls, nowPlayingState != nil else { return false }
         if hasManualNowPlayingTitleOverride {
@@ -379,6 +571,76 @@ final class TVRemoteAppViewModel: ObservableObject {
         return resolvedNowPlayingState(nowPlayingState)
     }
 
+    var appProfileSelections: [AppProfileSelection] {
+        AppProfileSelection.allCases
+    }
+
+    var appMacroTimingOptions: [AppMacroTiming] {
+        AppMacroTiming.allCases
+    }
+
+    var trackpadProfileOptions: [TrackpadCursorProfile] {
+        TrackpadCursorProfile.allCases
+    }
+
+    var selectedAppProfileLabel: String {
+        selectedAppProfile.title
+    }
+
+    var selectedAppMacroTimingLabel: String {
+        selectedAppMacroTiming.title
+    }
+
+    var selectedTrackpadProfileLabel: String {
+        selectedTrackpadProfile.title
+    }
+
+    var smartPlaybackControlLabel: String {
+        smartPlaybackControlEnabled ? "On" : "Off"
+    }
+
+    var pointerDebugModeLabel: String {
+        smartPlaybackControlEnabled ? "Smart" : "Normal"
+    }
+
+    var pointerDebugIsStorming: Bool {
+        pointerInputMetrics.isEventStorming || pointerTransportMetrics.isEventStorming
+    }
+
+    var featureGate: TVFeatureGate {
+        TVFeatureGate(preferredMode: appMode, premiumSnapshot: premiumSnapshot)
+    }
+
+    var effectiveAppMode: TVAppMode {
+        featureGate.effectiveMode
+    }
+
+    var isSimpleModeActive: Bool {
+        effectiveAppMode == .simple
+    }
+
+    var isProModeActive: Bool {
+        effectiveAppMode == .pro
+    }
+
+    var canUseProMode: Bool {
+        featureGate.hasProEntitlement
+    }
+
+    var appModeHintText: String {
+        if appMode == .pro && !canUseProMode {
+            return "Pro Mode needs an active Pro plan."
+        }
+        return effectiveAppMode.subtitle
+    }
+
+    private var resolvedAppProfile: AppProfile? {
+        appProfileManager.resolvedProfile(
+            selection: selectedAppProfile,
+            nowPlaying: effectiveNowPlayingState
+        )
+    }
+
     var recentWatchingHistory: [TVWatchHistoryEntry] {
         Array(nowWatchingHistory.prefix(6))
     }
@@ -402,6 +664,46 @@ final class TVRemoteAppViewModel: ObservableObject {
     var nonFavoriteQuickLaunchApps: [TVAppShortcut] {
         let favoriteIDs = Set(favoriteQuickLaunchIDs)
         return quickLaunchApps.filter { !favoriteIDs.contains($0.id) }
+    }
+
+    var appAwareControlsTitle: String {
+        "App Profile"
+    }
+
+    var appAwareControlsSubtitle: String {
+        switch selectedAppProfile {
+        case .auto:
+            if let detected = resolvedAppProfile {
+                return "Auto · \(detected.displayName)"
+            }
+            return "Auto · Waiting for app detection"
+        case .none:
+            return "No profile selected"
+        default:
+            return resolvedAppProfile?.displayName ?? selectedAppProfile.title
+        }
+    }
+
+    var appAwareControls: [AppMacro] {
+        guard supportsControls else { return [] }
+        return resolvedAppProfile?.quickActions ?? []
+    }
+
+    var dynamicAppControls: [DynamicAppControlAction] {
+        guard supportsControls else { return [] }
+        return Array(appContextState.controls.prefix(4))
+    }
+
+    var appContextHeaderText: String {
+        appContextState.family.title
+    }
+
+    var appContextSubtitleText: String {
+        let appName = appContextState.appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if appName.isEmpty || appName == "No App" {
+            return "Waiting for active app context."
+        }
+        return appName
     }
 
     var quickLaunchCountLocked: Int {
@@ -612,8 +914,68 @@ final class TVRemoteAppViewModel: ObservableObject {
         premiumSnapshot.statusLabel
     }
 
+    var premiumAnchorTitle: String {
+        "Unlimited Smart Scenes"
+    }
+
+    var premiumAnchorDetail: String {
+        switch premiumPaywallSource {
+        case "smart_scene_count_limit":
+            return "Create as many one-tap scenes as you need."
+        case "smart_scene_action_limit":
+            return "Add as many actions to each scene as you want."
+        case "custom_automation":
+            return "Run recurring routines without manual setup every time."
+        case "talk_to_tv":
+            return "Use voice dictation and send text directly to TV fields."
+        case "voice_macro":
+            return "Trigger your scenes instantly with custom phrases."
+        case "scene_copilot":
+            return "Generate complete scenes from plain-English prompts."
+        default:
+            return "Save one-tap routines for nights, sports, kids, and more."
+        }
+    }
+
+    var premiumHighlights: [TVPremiumHighlight] {
+        [
+            TVPremiumHighlight(
+                id: "anchor",
+                iconSystemName: "sparkles.tv.fill",
+                title: premiumAnchorTitle,
+                detail: premiumAnchorDetail
+            ),
+            TVPremiumHighlight(
+                id: "profiles",
+                iconSystemName: "rectangle.stack.badge.play.fill",
+                title: "App-Aware Controls",
+                detail: "Show app-specific shortcuts like Skip Intro, Guide, and Live."
+            ),
+            TVPremiumHighlight(
+                id: "voice",
+                iconSystemName: "waveform.badge.mic",
+                title: "Voice Macros",
+                detail: "Create voice triggers that run full scenes instantly."
+            ),
+            TVPremiumHighlight(
+                id: "reliability",
+                iconSystemName: "shield.lefthalf.filled.badge.checkmark",
+                title: "Reliability Insights",
+                detail: "Track command success, reconnect health, and diagnostics."
+            )
+        ]
+    }
+
+    var premiumSimpleModeGuaranteeText: String {
+        "Simple Mode remains fully usable: discovery, pairing, remote controls, and core shortcuts stay available."
+    }
+
+    var premiumInlinePitchText: String {
+        "Pro anchor: \(premiumAnchorTitle) plus App-Aware Controls, Voice Macros, and Reliability Insights."
+    }
+
     var premiumCTAButtonTitle: String {
-        premiumSnapshot.tier == .pro ? "Manage Pro" : "Upgrade to Pro"
+        premiumSnapshot.tier == .pro ? "Manage Pro" : "Unlock Pro"
     }
 
     var premiumPaywallHeadline: String {
@@ -624,31 +986,45 @@ final class TVRemoteAppViewModel: ObservableObject {
             return "Unlock Custom Automations"
         case "talk_to_tv":
             return "Unlock Talk to TV Pro"
+        case "enhance_talk_to_tv":
+            return "Unlock Talk to TV Pro"
         case "voice_macro":
             return "Unlock Voice Macros Pro"
         case "scene_copilot":
-            return "Unlock AI Scene Copilot"
+            return "Unlock Smart Scene Assistant"
+        case "enhance_scenes":
+            return "Unlock Smart Scenes Pro"
+        case "enhance_app_aware":
+            return "Unlock App-Aware Controls"
+        case "enhance_tab", "settings_tab", "devices_sheet":
+            return "Upgrade to Pulse Remote Pro"
         default:
-            return "Upgrade to Pro"
+            return "Unlock Pulse Remote Pro"
         }
     }
 
     var premiumPaywallBodyText: String {
         switch premiumPaywallSource {
         case "smart_scene_count_limit":
-            return "Free includes 1 smart scene. Pro unlocks unlimited scene presets."
+            return "Free includes one scene. Pro unlocks unlimited scene presets for every routine."
         case "smart_scene_action_limit":
-            return "Free includes up to 2 actions per scene. Pro unlocks unlimited actions."
+            return "Free includes two actions per scene. Pro unlocks unlimited scene actions."
         case "custom_automation":
-            return "Create and schedule unlimited custom automations with Pro."
+            return "Build and schedule advanced automations that run on your timeline."
         case "talk_to_tv":
-            return "Voice dictation and advanced Talk to TV controls are included in Pro."
+            return "Dictate and send TV text faster with Talk to TV Pro controls."
+        case "enhance_talk_to_tv":
+            return "Dictate and send TV text directly from your phone without extra navigation."
         case "voice_macro":
-            return "Create custom voice phrases that instantly run your Smart Scenes."
+            return "Use custom voice phrases to trigger scenes without extra taps."
         case "scene_copilot":
-            return "Describe a setup in plain English and AI Scene Copilot builds it for you."
+            return "Describe what you want and Smart Scene Assistant builds a scene draft instantly."
+        case "enhance_scenes":
+            return "Save one-tap scene routines and run them instantly from your dock."
+        case "enhance_app_aware":
+            return "Unlock app-specific shortcuts for faster playback and browsing flows."
         default:
-            return "Upgrade to Pro for premium workflows while keeping core remote controls fast and reliable."
+            return "Unlock advanced automation layers while keeping your core remote flow simple and fast."
         }
     }
 
@@ -660,12 +1036,24 @@ final class TVRemoteAppViewModel: ObservableObject {
             return "Automations"
         case "talk_to_tv":
             return "Talk to TV"
+        case "enhance_talk_to_tv":
+            return "Talk to TV"
         case "voice_macro":
             return "Voice Macros"
         case "scene_copilot":
-            return "AI Copilot"
+            return "Scene Assistant"
+        case "enhance_scenes":
+            return "Smart Scenes"
+        case "enhance_app_aware":
+            return "App-Aware"
+        case "pro_mode":
+            return "Pro Mode"
+        case "enhance_tab":
+            return "Enhance"
+        case "settings_tab":
+            return "Settings"
         case "devices_sheet":
-            return "Pro"
+            return "Devices"
         default:
             return "Upgrade"
         }
@@ -690,6 +1078,7 @@ final class TVRemoteAppViewModel: ObservableObject {
             ? "None"
             : snapshot.supportedCapabilities.map(\.rawValue).joined(separator: ", ")
         let latencyTelemetry = snapshot.commandLatencyTelemetry
+        let timingTelemetry = snapshot.connectionTimingTelemetry
         let latencySummary: String
         if let average = latencyTelemetry.averageLatencyMs,
            let p50 = latencyTelemetry.p50LatencyMs,
@@ -708,6 +1097,12 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
         let lastLatencyLabel = latencyTelemetry.lastLatencyMs.map { "\($0)ms" } ?? "N/A"
         let lastLatencyCommand = latencyTelemetry.lastCommandKey ?? "N/A"
+        let discoveryTiming = timingTelemetry.lastDiscoveryMs.map { "\($0)ms" } ?? "N/A"
+        let connectTiming = timingTelemetry.lastConnectMs.map { "\($0)ms" } ?? "N/A"
+        let reconnectTiming = timingTelemetry.lastReconnectMs.map { "\($0)ms" } ?? "N/A"
+        let averageConnectTiming = timingTelemetry.averageConnectMs.map { "\($0)ms" } ?? "N/A"
+        let p50ConnectTiming = timingTelemetry.p50ConnectMs.map { "\($0)ms" } ?? "N/A"
+        let p95ConnectTiming = timingTelemetry.p95ConnectMs.map { "\($0)ms" } ?? "N/A"
 
         return """
         Diagnostics Captured: \(timestamp)
@@ -718,6 +1113,11 @@ final class TVRemoteAppViewModel: ObservableObject {
         Reconnect Attempts: \(snapshot.reconnectAttempts)
         Command Retries: \(snapshot.commandRetryCount)
         Ping Failures: \(snapshot.pingFailureCount)
+        Discovery Timing: \(discoveryTiming)
+        Connect Timing: \(connectTiming)
+        Reconnect Timing: \(reconnectTiming)
+        Average Connect Timing: \(averageConnectTiming)
+        Connect Timing Percentiles: p50 \(p50ConnectTiming) • p95 \(p95ConnectTiming) • \(timingTelemetry.connectSampleCount) samples
         Last Auto-Recovery At: \(autoRecoveryTimestamp)
         Services: \(services)
         Capabilities: \(capabilities)
@@ -745,6 +1145,8 @@ final class TVRemoteAppViewModel: ObservableObject {
     func startIfNeeded() {
         guard !hasStarted else { return }
         hasStarted = true
+        isAppActiveInForeground = UIApplication.shared.applicationState == .active
+        updateVolumeButtonInterceptionState()
         premiumBillingService.start()
         recordGrowthEvent(
             .appLaunch,
@@ -763,11 +1165,8 @@ final class TVRemoteAppViewModel: ObservableObject {
             await self?.loadPremiumCatalog(forceRefresh: false)
         }
 
-        Task {
-            await controller.reconnectToLastDeviceIfPossible()
-            refreshDiagnostics()
-            evaluateAutomationsIfNeeded()
-        }
+        refreshDiagnostics()
+        evaluateAutomationsIfNeeded()
     }
 
     func refreshDiscovery() {
@@ -795,6 +1194,56 @@ final class TVRemoteAppViewModel: ObservableObject {
         reliabilitySnapshot = reliabilityTracker.snapshot()
         growthSnapshot = analyticsTracker.snapshot()
         premiumSnapshot = premiumAccessStore.snapshot()
+        refreshSharedExperienceState()
+    }
+
+    private func refreshSharedExperienceState() {
+        appContextState = appContextManager.resolveContext(
+            nowPlaying: effectiveNowPlayingState,
+            selectedProfile: selectedAppProfile
+        )
+        livePreviewState = livePreviewManager.buildPreview(
+            nowPlaying: effectiveNowPlayingState,
+            fallbackShortcut: currentNowPlayingShortcut(),
+            isConnected: supportsControls
+        )
+        deviceStateSnapshot = deviceStateManager.snapshot(
+            connectionState: connectionState,
+            nowPlaying: effectiveNowPlayingState,
+            isWiFiReady: isWiFiReadyForTVControl
+        )
+
+        let recoveryHint = connectionRecoveryService.hint(
+            for: connectionState,
+            networkReady: isWiFiReadyForTVControl
+        )
+        connectionRecoveryStatus = ConnectionRecoveryStatus(
+            attemptCount: connectionRecoveryService.attemptCount,
+            nextRetryDelay: connectionRecoveryService.nextBackoffDelay,
+            hint: recoveryHint
+        )
+    }
+
+    private func currentNowPlayingShortcut() -> TVAppShortcut? {
+        guard let state = effectiveNowPlayingState else { return nil }
+
+        if let appID = state.appID?.lowercased(),
+           let existing = quickLaunchApps.first(where: { $0.appID.lowercased() == appID }) {
+            return existing
+        }
+
+        let normalizedName = state.appName.lowercased()
+        if let existing = quickLaunchApps.first(where: { $0.title.lowercased() == normalizedName }) {
+            return existing
+        }
+
+        let fallbackID = "active-\(normalizedName.replacingOccurrences(of: " ", with: "-"))"
+        return TVAppShortcut(
+            id: fallbackID,
+            title: state.appName,
+            iconSystemName: "play.tv.fill",
+            appID: state.appID ?? fallbackID
+        )
     }
 
     func copyDiagnosticsToClipboard() {
@@ -906,13 +1355,13 @@ final class TVRemoteAppViewModel: ObservableObject {
     }
 
     func runFixMyTVWorkflow() {
-        fixMyTVStatusMessage = "Running TV checks..."
+        fixMyTVStatusMessage = "Running guided TV checks..."
+        fixMyTVWhatChangedHint = nil
         transientErrorMessage = nil
         isFixWorkflowRunning = true
+        isFixMyTVGuidePresented = true
+        resetFixMyTVWorkflow()
         refreshNetworkDiagnostics()
-        if !connectionState.isConnected {
-            refreshDiscovery()
-        }
         manualIPProbeStatus = nil
 
         Task {
@@ -930,11 +1379,39 @@ final class TVRemoteAppViewModel: ObservableObject {
                 isFixWorkflowRunning = false
             }
 
-            if networkCheckNeedsAttention {
-                fixMyTVStatusMessage = "Wi-Fi check failed. Connect iPhone and TV to the same Wi-Fi."
-                isDevicePickerPresented = true
+            setFixMyTVStep(
+                .localNetwork,
+                state: .running,
+                message: "Checking Wi-Fi path and local network access."
+            )
+            if networkCheckNeedsAttention || localNetworkGuidanceVisible {
+                let message = "Wi-Fi needs attention. Confirm iPhone and TV are on the same Wi-Fi."
+                fixMyTVStatusMessage = message
+                fixMyTVWhatChangedHint = connectionWhatChangedHint ?? "Local network path is unavailable."
+                setFixMyTVStep(.localNetwork, state: .failed, message: networkStatusText)
+                markRemainingFixStepsSkipped(after: .localNetwork)
                 finishFix(success: false)
                 return
+            }
+            setFixMyTVStep(.localNetwork, state: .success, message: networkStatusText)
+
+            setFixMyTVStep(
+                .rescan,
+                state: .running,
+                message: "Scanning for nearby LG TVs..."
+            )
+            refreshDiscovery()
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            let discoveredCount = discoveredDevices.count
+            if discoveredCount > 0 {
+                let summary = discoveredCount == 1 ? "1 TV discovered." : "\(discoveredCount) TVs discovered."
+                setFixMyTVStep(.rescan, state: .success, message: summary)
+            } else {
+                setFixMyTVStep(
+                    .rescan,
+                    state: .failed,
+                    message: "No TVs discovered right now. Continuing with saved devices."
+                )
             }
 
             let candidate = activeDevice ?? knownDevices
@@ -942,11 +1419,46 @@ final class TVRemoteAppViewModel: ObservableObject {
                 .first
 
             guard let candidate else {
-                fixMyTVStatusMessage = "No saved TV yet. Pick your TV from Devices."
-                isDevicePickerPresented = true
+                fixMyTVStatusMessage = "No saved TV found. Choose TV or enter IP to continue."
+                fixMyTVWhatChangedHint = "This iPhone does not have a previously paired TV."
+                setFixMyTVStep(
+                    .manualIPReachability,
+                    state: .failed,
+                    message: "No remembered TV IP available to test."
+                )
+                markRemainingFixStepsSkipped(after: .manualIPReachability)
                 finishFix(success: false)
                 return
             }
+
+            setFixMyTVStep(
+                .manualIPReachability,
+                state: .running,
+                message: "Probing \(candidate.ip) on 3000/3001."
+            )
+            let port3000 = await probeTCP(host: candidate.ip, port: 3000)
+            let port3001 = await probeTCP(host: candidate.ip, port: 3001)
+            guard port3000 || port3001 else {
+                fixMyTVStatusMessage = "TV IP is not reachable. Use Choose TV or Manual IP."
+                fixMyTVWhatChangedHint = "TV may be off, moved to a new IP, or blocked by router isolation."
+                setFixMyTVStep(
+                    .manualIPReachability,
+                    state: .failed,
+                    message: "Could not reach \(candidate.ip) on 3000/3001."
+                )
+                setFixMyTVStep(.pairingRetry, state: .skipped, message: "Skipped until TV is reachable.")
+                setFixMyTVStep(.diagnosticsExport, state: .running, message: "Preparing diagnostics snapshot...")
+                refreshDiagnostics()
+                setFixMyTVStep(.diagnosticsExport, state: .success, message: "Diagnostics ready to copy and share.")
+                finishFix(success: false)
+                return
+            }
+            let reachablePort = port3000 ? "3000" : "3001"
+            setFixMyTVStep(
+                .manualIPReachability,
+                state: .success,
+                message: "TV responded on port \(reachablePort)."
+            )
 
             if connectionState.isConnected, activeDevice?.id == candidate.id {
                 if await controller.fetchVolumeState() != nil {
@@ -954,24 +1466,19 @@ final class TVRemoteAppViewModel: ObservableObject {
                     await refreshVolumeState()
                     await refreshQuickLaunchApps()
                     await refreshNowPlayingState()
+                    setFixMyTVStep(.pairingRetry, state: .success, message: "Existing connection is healthy.")
+                    setFixMyTVStep(.diagnosticsExport, state: .running, message: "Refreshing diagnostics...")
                     refreshDiagnostics()
+                    setFixMyTVStep(.diagnosticsExport, state: .success, message: "Diagnostics ready to copy and share.")
                     Haptics.success()
-                    fixMyTVStatusMessage = "\(candidate.name) is already connected and healthy."
+                    fixMyTVStatusMessage = "\(candidate.name) is healthy. No reconnect needed."
                     finishFix(success: true)
                     return
                 }
-
-                fixMyTVStatusMessage = "Connection looked stale. Attempting reconnect..."
             }
 
-            let port3000 = await probeTCP(host: candidate.ip, port: 3000)
-            let port3001 = await probeTCP(host: candidate.ip, port: 3001)
-            guard port3000 || port3001 else {
-                fixMyTVStatusMessage = "TV was not reachable on 3000/3001. Check TV Wi-Fi and LG Connect Apps."
-                isDevicePickerPresented = true
-                finishFix(success: false)
-                return
-            }
+            fixMyTVStatusMessage = "Trying reconnect and pairing retry..."
+            setFixMyTVStep(.pairingRetry, state: .running, message: "Reconnecting to \(candidate.name).")
 
             do {
                 do {
@@ -990,24 +1497,60 @@ final class TVRemoteAppViewModel: ObservableObject {
                 await refreshVolumeState()
                 await refreshQuickLaunchApps()
                 await refreshNowPlayingState()
+                setFixMyTVStep(.pairingRetry, state: .success, message: "Connected to \(candidate.name).")
+                setFixMyTVStep(.diagnosticsExport, state: .running, message: "Refreshing diagnostics...")
                 refreshDiagnostics()
+                setFixMyTVStep(.diagnosticsExport, state: .success, message: "Diagnostics ready to copy and share.")
+                fixMyTVStatusMessage = "Connection restored."
+                fixMyTVWhatChangedHint = nil
                 Haptics.success()
-                fixMyTVStatusMessage = "Reconnected to \(candidate.name)."
                 finishFix(success: true)
             } catch {
                 recordReliability(.connection, success: false)
                 if Self.isCancellationError(error) {
-                    fixMyTVStatusMessage = "TV check was interrupted. Try again."
+                    fixMyTVStatusMessage = "Pairing ended before completion. Try again."
+                    fixMyTVWhatChangedHint = "Pairing prompt may have timed out or been dismissed on TV."
+                    setFixMyTVStep(.pairingRetry, state: .failed, message: "Pairing ended before completion.")
+                    setFixMyTVStep(.diagnosticsExport, state: .running, message: "Preparing diagnostics snapshot...")
                     refreshDiagnostics()
+                    setFixMyTVStep(.diagnosticsExport, state: .success, message: "Diagnostics ready to copy and share.")
                     finishFix(success: false)
                     return
                 }
-                transientErrorMessage = error.userFacingMessage
-                fixMyTVStatusMessage = "Reconnect failed. Open Devices and reconnect manually."
+                fixMyTVStatusMessage = "Reconnect failed. Use Choose TV or Manual IP."
+                fixMyTVWhatChangedHint = Self.connectionChangeHint(forFailureMessage: error.userFacingMessage)
+                setFixMyTVStep(.pairingRetry, state: .failed, message: error.userFacingMessage)
+                setFixMyTVStep(.diagnosticsExport, state: .running, message: "Preparing diagnostics snapshot...")
                 refreshDiagnostics()
-                isDevicePickerPresented = true
+                setFixMyTVStep(.diagnosticsExport, state: .success, message: "Diagnostics ready to copy and share.")
                 finishFix(success: false)
             }
+        }
+    }
+
+    private func resetFixMyTVWorkflow() {
+        fixMyTVWorkflowSteps = TVFixMyTVStepID.allCases.map {
+            TVFixMyTVStepProgress(id: $0, state: .pending, message: $0.defaultMessage)
+        }
+    }
+
+    private func setFixMyTVStep(
+        _ stepID: TVFixMyTVStepID,
+        state: TVFixMyTVStepState,
+        message: String
+    ) {
+        guard let index = fixMyTVWorkflowSteps.firstIndex(where: { $0.id == stepID }) else { return }
+        fixMyTVWorkflowSteps[index].state = state
+        fixMyTVWorkflowSteps[index].message = message
+    }
+
+    private func markRemainingFixStepsSkipped(after completedStep: TVFixMyTVStepID) {
+        for index in fixMyTVWorkflowSteps.indices {
+            let step = fixMyTVWorkflowSteps[index]
+            guard step.id.rawValue > completedStep.rawValue else { continue }
+            guard step.state == .pending || step.state == .running else { continue }
+            fixMyTVWorkflowSteps[index].state = .skipped
+            fixMyTVWorkflowSteps[index].message = "Skipped."
         }
     }
 
@@ -1378,6 +1921,92 @@ final class TVRemoteAppViewModel: ObservableObject {
         defaults.set(isVisible, forKey: advancedSettingsVisibleKey)
     }
 
+    func setPhoneButtonsTVVolumeEnabled(_ enabled: Bool) {
+        phoneButtonsTVVolumeEnabled = enabled
+        defaults.set(enabled, forKey: phoneButtonsTVVolumeEnabledKey)
+        if enabled {
+            defaults.set(true, forKey: phoneButtonsTVVolumePromptShownKey)
+        }
+        updateVolumeButtonInterceptionState()
+    }
+
+    func setSelectedAppProfile(_ selection: AppProfileSelection) {
+        selectedAppProfile = selection
+        defaults.set(selection.rawValue, forKey: selectedAppProfileKey)
+        refreshSharedExperienceState()
+    }
+
+    func setSelectedAppMacroTiming(_ timing: AppMacroTiming) {
+        selectedAppMacroTiming = timing
+        defaults.set(timing.rawValue, forKey: selectedAppMacroTimingKey)
+    }
+
+    func setSelectedTrackpadProfile(_ profile: TrackpadCursorProfile) {
+        selectedTrackpadProfile = profile
+        defaults.set(profile.rawValue, forKey: selectedTrackpadProfileKey)
+    }
+
+    func setSmartPlaybackControlEnabled(_ enabled: Bool) {
+        smartPlaybackControlEnabled = enabled
+        defaults.set(enabled, forKey: smartPlaybackControlEnabledKey)
+        refreshSharedExperienceState()
+    }
+
+    func setAppMode(_ mode: TVAppMode) {
+        if mode == .pro, !canUseProMode {
+            presentPremiumPaywall(source: "pro_mode")
+            return
+        }
+        appMode = mode
+        defaults.set(mode.rawValue, forKey: appModeKey)
+    }
+
+    func setDeveloperModeEnabled(_ enabled: Bool) {
+        developerModeEnabled = enabled
+        defaults.set(enabled, forKey: developerModeEnabledKey)
+    }
+
+    func runDynamicAppControl(_ control: DynamicAppControlAction) {
+        let macro = AppMacro(
+            id: control.id,
+            title: control.title,
+            iconSystemName: control.iconSystemName,
+            isAccent: control.isAccent,
+            steps: control.steps
+        )
+        runAppProfileMacro(macro)
+    }
+
+    func resumeContinueWatching(_ item: ContinueWatchingItem) {
+        if let appID = item.appID, !appID.isEmpty {
+            send(.launchApp(appID))
+            return
+        }
+        send(.home)
+    }
+
+    func handleGestureShortcut(translation: CGSize) {
+        guard supportsControls else { return }
+        guard let intent = gestureControlEngine.swipeIntent(translation: translation) else { return }
+        switch intent {
+        case let .command(command):
+            send(command)
+        case .playPause:
+            runPrimaryPlayPauseCommand()
+        }
+    }
+
+    func handleTwoFingerTapShortcut() {
+        guard supportsControls else { return }
+        let intent = gestureControlEngine.twoFingerTapIntent()
+        switch intent {
+        case let .command(command):
+            send(command)
+        case .playPause:
+            runPrimaryPlayPauseCommand()
+        }
+    }
+
     func isAppLocked(_ app: TVAppShortcut) -> Bool {
         guard isAppInputLockEnabled else { return false }
         return lockedAppIDs.contains(app.id.lowercased())
@@ -1621,6 +2250,11 @@ final class TVRemoteAppViewModel: ObservableObject {
                 fixMyTVStatusMessage = "Connected to \(device.name)."
                 refreshDiagnostics()
             } catch {
+                if Self.isCancellationError(error) {
+                    fixMyTVStatusMessage = "Pairing was interrupted. Trying again is safe."
+                    refreshDiagnostics()
+                    return
+                }
                 recordReliability(.connection, success: false)
                 recordGrowthEvent(
                     .connectResult,
@@ -1671,6 +2305,11 @@ final class TVRemoteAppViewModel: ObservableObject {
                 fixMyTVStatusMessage = "Connected by IP (\(candidate))."
                 refreshDiagnostics()
             } catch {
+                if Self.isCancellationError(error) {
+                    manualIPProbeStatus = "Pairing was interrupted. Try connect again."
+                    refreshDiagnostics()
+                    return
+                }
                 recordReliability(.connection, success: false)
                 recordGrowthEvent(
                     .connectResult,
@@ -1717,15 +2356,41 @@ final class TVRemoteAppViewModel: ObservableObject {
 
     func disconnect() {
         controller.disconnect()
+        connectionRecoveryService.reset()
+        updateVolumeButtonInterceptionState()
         stopNowPlayingPolling(clearState: true)
         stopVoiceCapture(keepStatus: false)
         refreshDiagnostics()
     }
 
     func send(_ command: TVCommand) {
+        cancelActiveSmartSceneRunIfNeeded()
+        applyOptimisticCommandPulse(for: command)
+        dispatchCommand(command)
+    }
+
+    private func runPrimaryPlayPauseCommand() {
+        if let macro = dynamicAppControls.first(where: {
+            let token = "\($0.id) \($0.title)".lowercased()
+            return token.contains("play_pause") || token.contains("play/pause")
+        }) {
+            runDynamicAppControl(macro)
+            return
+        }
+        send(.select)
+    }
+
+    func pulseOptimisticControl(_ key: String, triggerHaptic: Bool = false) {
+        applyOptimisticPulse(forKey: key, triggerHaptic: triggerHaptic)
+    }
+
+    private func dispatchCommand(_ command: TVCommand) {
+        let key = command.rateLimitKey
         if command.coalescesWhileBusy {
-            let key = command.rateLimitKey
-            guard !inFlightContinuousCommandKeys.contains(key) else { return }
+            if inFlightContinuousCommandKeys.contains(key) {
+                pendingContinuousCommands[key] = command
+                return
+            }
             inFlightContinuousCommandKeys.insert(key)
         }
 
@@ -1733,14 +2398,151 @@ final class TVRemoteAppViewModel: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
-            _ = await self.sendCommandAndHandleResult(command)
-            if command.coalescesWhileBusy {
-                self.inFlightContinuousCommandKeys.remove(command.rateLimitKey)
+            let success = await self.sendCommandAndHandleResult(command)
+            guard command.coalescesWhileBusy else { return }
+            self.finishContinuousDispatch(forKey: key, lastAttemptSucceeded: success)
+        }
+    }
+
+    private func finishContinuousDispatch(forKey key: String, lastAttemptSucceeded: Bool) {
+        guard inFlightContinuousCommandKeys.contains(key) else { return }
+
+        // Avoid command storm loops while disconnected/erroring: drop queued repeats until control is live again.
+        guard lastAttemptSucceeded, supportsControls else {
+            pendingContinuousCommands.removeValue(forKey: key)
+            inFlightContinuousCommandKeys.remove(key)
+            return
+        }
+
+        guard let next = pendingContinuousCommands.removeValue(forKey: key) else {
+            inFlightContinuousCommandKeys.remove(key)
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            let success = await self.sendCommandAndHandleResult(next)
+            self.finishContinuousDispatch(forKey: key, lastAttemptSucceeded: success)
+        }
+    }
+
+    private func applyOptimisticCommandPulse(for command: TVCommand) {
+        applyOptimisticPulse(forKey: command.rateLimitKey, triggerHaptic: false)
+    }
+
+    private func applyOptimisticPulse(forKey key: String, triggerHaptic: Bool) {
+        optimisticCommandKeys.insert(key)
+        optimisticCommandClearTasks[key]?.cancel()
+        if triggerHaptic {
+            Haptics.commandOptimistic()
+        }
+
+        optimisticCommandClearTasks[key] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard let self else { return }
+            self.optimisticCommandKeys.remove(key)
+            self.optimisticCommandClearTasks[key] = nil
+        }
+    }
+
+    func sendPointerDelta(_ delta: CGSize, inputTimestamp: TimeInterval) {
+        guard supportsControls else { return }
+        guard abs(delta.width) > 0.0001 || abs(delta.height) > 0.0001 else { return }
+
+        controller.sendPointerDelta(
+            dx: Double(delta.width),
+            dy: Double(delta.height),
+            inputTimestamp: inputTimestamp
+        )
+    }
+
+    func updatePointerInputMetrics(_ metrics: TVPointerInputMetrics) {
+        pointerInputMetrics = metrics
+    }
+
+    func sendPlaybackScrubCommand(_ command: TVCommand) {
+        guard supportsControls else { return }
+        guard smartPlaybackControlEnabled else {
+            send(command)
+            return
+        }
+        switch command {
+        case .left:
+            sendAdaptiveScrub(velocityX: -240, touchCount: 1)
+        case .right:
+            sendAdaptiveScrub(velocityX: 240, touchCount: 1)
+        default:
+            send(command)
+        }
+    }
+
+    func sendAdaptiveScrub(velocityX: CGFloat, touchCount: Int) {
+        guard supportsControls else { return }
+        guard let action = scrubEngine.action(for: velocityX, touchCount: touchCount) else { return }
+        let burst = scrubEngine.commandBurst(for: action)
+        for command in burst {
+            dispatchCommand(command)
+        }
+    }
+
+    func sendSelectFromPointerSurface() {
+        guard supportsControls else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.controller.sendPointerClick()
+                self.refreshDiagnostics()
+            } catch {
+                _ = await self.sendCommandAndHandleResult(.select)
+            }
+        }
+    }
+
+    func volumeDownFromUI() {
+        maybePresentPhoneButtonsVolumePrompt(trigger: .onScreenVolume)
+        send(.volumeDown)
+    }
+
+    func volumeUpFromUI() {
+        maybePresentPhoneButtonsVolumePrompt(trigger: .onScreenVolume)
+        send(.volumeUp)
+    }
+
+    func runAppProfileMacro(_ macro: AppMacro) {
+        cancelActiveSmartSceneRunIfNeeded()
+        guard supportsControls else {
+            transientErrorMessage = TVControllerError.notConnected.localizedDescription
+            return
+        }
+
+        let runID = UUID()
+        activeAppMacroRunID = runID
+        isRunningAppProfileMacro = true
+
+        let task = appMacroEngine.run(
+            macro: macro,
+            timing: selectedAppMacroTiming
+        ) { [weak self] command in
+            guard let self else { return false }
+            return await self.sendCommandAndHandleResult(command)
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            let success = await task.value
+            guard self.activeAppMacroRunID == runID else { return }
+            self.activeAppMacroRunID = nil
+            self.isRunningAppProfileMacro = false
+            if success {
+                self.sceneStatusMessage = "Ran \(macro.title)."
+            } else if self.sceneStatusMessage == nil {
+                self.sceneStatusMessage = "Could not complete \(macro.title)."
             }
         }
     }
 
     func toggleMute() {
+        maybePresentPhoneButtonsVolumePrompt(trigger: .onScreenVolume)
         send(.mute(!isMuted))
     }
 
@@ -1749,6 +2551,7 @@ final class TVRemoteAppViewModel: ObservableObject {
     }
 
     func powerOnTV() {
+        cancelActiveSmartSceneRunIfNeeded()
         wakeReconnectTask?.cancel()
         wakeReconnectTask = nil
         isWakeReconnectInProgress = false
@@ -1856,6 +2659,7 @@ final class TVRemoteAppViewModel: ObservableObject {
 
     func reconnectCurrentTV() {
         fixMyTVStatusMessage = "Reconnecting..."
+        fixMyTVWhatChangedHint = nil
         transientErrorMessage = nil
 
         Task { [weak self] in
@@ -1864,12 +2668,14 @@ final class TVRemoteAppViewModel: ObservableObject {
             if self.connectionState.isConnected {
                 Haptics.success()
                 self.fixMyTVStatusMessage = "Reconnected."
+                self.fixMyTVWhatChangedHint = nil
                 Task { [weak self] in
                     guard let self else { return }
                     await self.runPostReconnectRefresh()
                 }
             } else if self.fixMyTVStatusMessage == "Reconnecting..." {
                 self.fixMyTVStatusMessage = "Reconnect attempt finished. If needed, use Fix My TV."
+                self.fixMyTVWhatChangedHint = self.connectionWhatChangedHint
             }
             self.refreshDiagnostics()
         }
@@ -2108,6 +2914,7 @@ final class TVRemoteAppViewModel: ObservableObject {
     }
 
     func setVolumeLevel(_ proposedLevel: Double) {
+        maybePresentPhoneButtonsVolumePrompt(trigger: .onScreenVolume)
         let clamped = max(0, min(100, proposedLevel))
         volumeLevel = clamped
 
@@ -2300,9 +3107,22 @@ final class TVRemoteAppViewModel: ObservableObject {
     }
 
     func runSmartScene(_ scene: TVSmartScene) {
-        Task { [weak self] in
+        cancelActiveSmartSceneRunIfNeeded()
+        isRunningSmartScene = true
+        activeSmartSceneID = scene.id
+
+        smartSceneRunTask = Task { [weak self] in
             guard let self else { return }
             let success = await self.executeSmartScene(scene)
+            defer {
+                if self.activeSmartSceneID == scene.id {
+                    self.activeSmartSceneID = nil
+                    self.isRunningSmartScene = false
+                    self.smartSceneRunTask = nil
+                }
+            }
+
+            guard !Task.isCancelled else { return }
             if success {
                 self.recordAIPatternUsage(
                     actions: scene.actions,
@@ -2326,6 +3146,8 @@ final class TVRemoteAppViewModel: ObservableObject {
     func handleScenePhase(_ scenePhase: ScenePhase) {
         switch scenePhase {
         case .active:
+            isAppActiveInForeground = true
+            updateVolumeButtonInterceptionState()
             premiumBillingService.start()
             startAutomationTimerIfNeeded()
             startReliabilityWatchdogIfNeeded()
@@ -2342,6 +3164,8 @@ final class TVRemoteAppViewModel: ObservableObject {
                 evaluateAutomationsIfNeeded()
             }
         case .background:
+            isAppActiveInForeground = false
+            updateVolumeButtonInterceptionState()
             stopVoiceCapture(keepStatus: false)
             automationTimer?.invalidate()
             automationTimer = nil
@@ -2349,6 +3173,8 @@ final class TVRemoteAppViewModel: ObservableObject {
             stopNowPlayingPolling(clearState: false)
             break
         case .inactive:
+            isAppActiveInForeground = false
+            updateVolumeButtonInterceptionState()
             stopVoiceCapture(keepStatus: false)
             stopReliabilityWatchdog()
             stopNowPlayingPolling(clearState: false)
@@ -2362,9 +3188,19 @@ final class TVRemoteAppViewModel: ObservableObject {
         transientErrorMessage = nil
     }
 
+    func respondToPhoneButtonsTVVolumePrompt(enable: Bool) {
+        defaults.set(true, forKey: phoneButtonsTVVolumePromptShownKey)
+        isPhoneButtonsTVVolumePromptPresented = false
+        if enable {
+            setPhoneButtonsTVVolumeEnabled(true)
+        }
+    }
+
     func clearWatchingHistory() {
         nowWatchingHistory = []
         defaults.removeObject(forKey: watchingHistoryKey)
+        continueWatchingItems = continueWatchingManager.clear()
+        refreshSharedExperienceState()
     }
 
     func currentNowPlayingManualTitleDraft() -> String {
@@ -2443,12 +3279,15 @@ final class TVRemoteAppViewModel: ObservableObject {
         controller.onStateChanged = { [weak self] state in
             guard let self else { return }
 
+            let previousState = self.connectionState
             self.connectionState = state
             self.syncWakeMACDraft()
             self.refreshDiagnostics()
+            self.updateVolumeButtonInterceptionState()
 
             switch state {
             case .reconnecting:
+                _ = self.connectionRecoveryService.markAttempt()
                 if !self.isFixWorkflowRunning {
                     self.recordGrowthEvent(
                         .connectAttempt,
@@ -2459,9 +3298,14 @@ final class TVRemoteAppViewModel: ObservableObject {
                     self.isAutoReconnectTrackingActive = true
                 }
             case .connected:
+                self.connectionRecoveryService.reset()
                 self.wakeReconnectTask?.cancel()
                 self.wakeReconnectTask = nil
                 self.isWakeReconnectInProgress = false
+                self.maybePresentPhoneButtonsVolumePrompt(trigger: .connected)
+                if case .reconnecting = previousState {
+                    self.hapticManager.reconnectSuccess()
+                }
                 if self.isAutoReconnectTrackingActive {
                     self.recordReliability(.autoReconnect, success: true)
                     self.recordGrowthEvent(
@@ -2474,6 +3318,7 @@ final class TVRemoteAppViewModel: ObservableObject {
                     self.isAutoReconnectTrackingActive = false
                 }
             case .failed:
+                _ = self.connectionRecoveryService.markAttempt()
                 if self.isDiscoveryAttemptInFlight && self.discoveredDevices.isEmpty {
                     self.completeDiscoveryReliabilityAttempt(success: false)
                 }
@@ -2490,6 +3335,7 @@ final class TVRemoteAppViewModel: ObservableObject {
                     self.isAutoReconnectTrackingActive = false
                 }
             case .idle:
+                self.connectionRecoveryService.reset()
                 self.wakeReconnectTask?.cancel()
                 self.wakeReconnectTask = nil
                 self.isWakeReconnectInProgress = false
@@ -2501,6 +3347,11 @@ final class TVRemoteAppViewModel: ObservableObject {
             guard state.isConnected else {
                 self.consecutiveHealthCheckFailures = 0
                 self.sceneCopilotContextSuggestions = []
+                self.activeAppMacroRunID = nil
+                self.isRunningAppProfileMacro = false
+                self.appMacroEngine.cancelCurrentMacro()
+                self.inFlightContinuousCommandKeys.removeAll()
+                self.pendingContinuousCommands.removeAll()
                 self.stopNowPlayingPolling(clearState: true)
                 self.stopVoiceCapture(keepStatus: false)
                 return
@@ -2530,6 +3381,7 @@ final class TVRemoteAppViewModel: ObservableObject {
         guard supportsControls else {
             nowPlayingState = nil
             sceneCopilotContextSuggestions = []
+            refreshSharedExperienceState()
             return
         }
 
@@ -2538,6 +3390,7 @@ final class TVRemoteAppViewModel: ObservableObject {
             recordWatchingHistoryIfNeeded(for: resolvedNowPlayingState(latest))
         }
         refreshSceneCopilotContextSuggestions()
+        refreshSharedExperienceState()
     }
 
     private func startVoiceCapture() async {
@@ -2735,6 +3588,7 @@ final class TVRemoteAppViewModel: ObservableObject {
     }
 
     private func updateNetworkStatusText(path: NWPath) {
+        defer { refreshSharedExperienceState() }
         guard path.status == .satisfied else {
             isWiFiReadyForTVControl = false
             networkStatusText = "Wi-Fi not connected. Connect iPhone and TV to the same network."
@@ -2965,6 +3819,10 @@ final class TVRemoteAppViewModel: ObservableObject {
                 )
                 saveWatchingHistory()
             }
+            continueWatchingItems = continueWatchingManager.record(
+                nowPlaying: nowPlaying,
+                existingItems: continueWatchingItems
+            )
             return
         }
 
@@ -2980,6 +3838,10 @@ final class TVRemoteAppViewModel: ObservableObject {
             nowWatchingHistory = Array(nowWatchingHistory.prefix(40))
         }
         saveWatchingHistory()
+        continueWatchingItems = continueWatchingManager.record(
+            nowPlaying: nowPlaying,
+            existingItems: continueWatchingItems
+        )
     }
 
     private func loadPowerSetupChecklistState() {
@@ -2990,6 +3852,111 @@ final class TVRemoteAppViewModel: ObservableObject {
 
     private func loadAdvancedSettingsState() {
         isAdvancedSettingsVisible = defaults.bool(forKey: advancedSettingsVisibleKey)
+    }
+
+    private func loadPhoneButtonsVolumeSettings() {
+        phoneButtonsTVVolumeEnabled = defaults.bool(forKey: phoneButtonsTVVolumeEnabledKey)
+    }
+
+    private func loadAppProfileSettings() {
+        if let rawSelection = defaults.string(forKey: selectedAppProfileKey),
+           let selection = AppProfileSelection(rawValue: rawSelection) {
+            selectedAppProfile = selection
+        }
+
+        if let rawTiming = defaults.string(forKey: selectedAppMacroTimingKey),
+           let timing = AppMacroTiming(rawValue: rawTiming) {
+            selectedAppMacroTiming = timing
+        }
+    }
+
+    private func loadTrackpadSettings() {
+        if let rawProfile = defaults.string(forKey: selectedTrackpadProfileKey),
+           let profile = TrackpadCursorProfile(rawValue: rawProfile) {
+            selectedTrackpadProfile = profile
+        } else {
+            selectedTrackpadProfile = .balanced
+        }
+    }
+
+    private func loadSmartPlaybackControlSetting() {
+        if defaults.object(forKey: smartPlaybackControlEnabledKey) == nil {
+            smartPlaybackControlEnabled = true
+            defaults.set(true, forKey: smartPlaybackControlEnabledKey)
+        } else {
+            smartPlaybackControlEnabled = defaults.bool(forKey: smartPlaybackControlEnabledKey)
+        }
+    }
+
+    private func loadAppModeSetting() {
+        if let raw = defaults.string(forKey: appModeKey),
+           let mode = TVAppMode(rawValue: raw) {
+            appMode = mode
+        } else {
+            appMode = .simple
+        }
+    }
+
+    private func loadDeveloperModeSetting() {
+        developerModeEnabled = defaults.bool(forKey: developerModeEnabledKey)
+    }
+
+    private func configureVolumeButtonInterceptor() {
+        volumeButtonInterceptor.onButtonPress = { [weak self] direction in
+            self?.handleHardwareVolumeButtonPress(direction)
+        }
+    }
+
+    private func updateVolumeButtonInterceptionState() {
+        let shouldIntercept = phoneButtonsTVVolumeEnabled
+            && isAppActiveInForeground
+            && connectionState.isConnected
+
+        if shouldIntercept {
+            volumeButtonInterceptor.start()
+        } else {
+            volumeButtonInterceptor.stop()
+        }
+    }
+
+    private func maybePresentPhoneButtonsVolumePrompt(trigger: PhoneButtonsPromptTrigger) {
+        guard !phoneButtonsTVVolumeEnabled else { return }
+        guard isAppActiveInForeground else { return }
+        guard !defaults.bool(forKey: phoneButtonsTVVolumePromptShownKey) else { return }
+        guard !isPhoneButtonsTVVolumePromptPresented else { return }
+
+        switch trigger {
+        case .connected, .onScreenVolume:
+            isPhoneButtonsTVVolumePromptPresented = true
+        }
+    }
+
+    private func handleHardwareVolumeButtonPress(_ direction: VolumeButtonInterceptor.Direction) {
+        guard phoneButtonsTVVolumeEnabled else { return }
+        guard isAppActiveInForeground else { return }
+        guard supportsControls else { return }
+
+        let command: TVCommand = direction == .up ? .volumeUp : .volumeDown
+        Task { [weak self] in
+            guard let self else { return }
+            let success = await self.sendCommandAndHandleResult(command)
+            guard success else { return }
+
+            if !self.defaults.bool(forKey: self.phoneButtonsTVVolumeToastShownKey) {
+                self.defaults.set(true, forKey: self.phoneButtonsTVVolumeToastShownKey)
+                self.phoneButtonsTVVolumeToastMessage = "TV Volume Mode Active"
+                self.schedulePhoneButtonsVolumeToastClear()
+            }
+        }
+    }
+
+    private func schedulePhoneButtonsVolumeToastClear() {
+        phoneButtonsToastTask?.cancel()
+        phoneButtonsToastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.phoneButtonsTVVolumeToastMessage = nil
+        }
     }
 
     private func syncPlexMetadataDraft() {
@@ -3166,6 +4133,11 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
 
         for (index, action) in scene.actions.enumerated() {
+            if Task.isCancelled {
+                sceneStatusMessage = "Scene interrupted."
+                return false
+            }
+
             guard let command = command(for: action) else {
                 sceneStatusMessage = "Scene has an invalid step: \(action.kind.title)."
                 if source == "voice_macro" {
@@ -3176,6 +4148,10 @@ final class TVRemoteAppViewModel: ObservableObject {
 
             let success = await sendCommandAndHandleResult(command)
             if !success {
+                if Task.isCancelled {
+                    sceneStatusMessage = "Scene interrupted."
+                    return false
+                }
                 sceneStatusMessage = "Scene stopped at step \(index + 1): \(action.kind.title)."
                 if source == "voice_macro" {
                     voiceMacroStatusMessage = "Macro stopped at step \(index + 1)."
@@ -3185,6 +4161,10 @@ final class TVRemoteAppViewModel: ObservableObject {
 
             if index < scene.actions.count - 1 {
                 try? await Task.sleep(nanoseconds: 160_000_000)
+                if Task.isCancelled {
+                    sceneStatusMessage = "Scene interrupted."
+                    return false
+                }
             }
         }
 
@@ -3195,6 +4175,14 @@ final class TVRemoteAppViewModel: ObservableObject {
         sceneStatusMessage = "Scene complete: \(scene.name)."
         Haptics.success()
         return true
+    }
+
+    private func cancelActiveSmartSceneRunIfNeeded() {
+        guard isRunningSmartScene else { return }
+        smartSceneRunTask?.cancel()
+        smartSceneRunTask = nil
+        activeSmartSceneID = nil
+        isRunningSmartScene = false
     }
 
     private func normalizeMacroPhrase(_ phrase: String) -> String {
@@ -3630,7 +4618,7 @@ final class TVRemoteAppViewModel: ObservableObject {
             return TVSceneAction(kind: .launchApp, payload: appID)
         case let .inputSwitch(inputID):
             return TVSceneAction(kind: .switchInput, payload: inputID)
-        case .menu, .up, .down, .left, .right, .select, .keyboardText:
+        case .menu, .search, .up, .down, .left, .right, .select, .keyboardText:
             return nil
         }
     }
@@ -3662,6 +4650,8 @@ final class TVRemoteAppViewModel: ObservableObject {
             return ("Switch Input", "rectangle.on.rectangle")
         case .menu:
             return ("Open Menu", "slider.horizontal.3")
+        case .search:
+            return ("Search", "magnifyingglass")
         case .up:
             return ("Navigate Up", "chevron.up")
         case .down:
@@ -4026,7 +5016,7 @@ final class TVRemoteAppViewModel: ObservableObject {
             return true
         }
 
-        premiumStatusMessage = "\(feature.title) is part of Pro."
+        premiumStatusMessage = "\(feature.title) is part of Pro. Core remote controls stay available on Free."
         presentPremiumPaywall(
             source: source,
             dismissDevicePicker: isDevicePickerPresented
@@ -4169,7 +5159,8 @@ final class TVRemoteAppViewModel: ObservableObject {
 
         if requiresConnection,
            let required = requiredCapability(for: command),
-           !activeCapabilities.contains(required) {
+           !activeCapabilities.contains(required),
+           !shouldBypassCapabilityPreflight(for: command) {
             transientErrorMessage = TVControllerError.commandUnsupported.localizedDescription
             return false
         }
@@ -4201,6 +5192,10 @@ final class TVRemoteAppViewModel: ObservableObject {
             refreshDiagnostics()
             return true
         } catch {
+            if Self.isCancellationError(error) {
+                refreshDiagnostics()
+                return false
+            }
             recordReliability(.command, success: false)
             recordGrowthEvent(
                 .commandResult,
@@ -4297,6 +5292,15 @@ final class TVRemoteAppViewModel: ObservableObject {
         return error.userFacingMessage
     }
 
+    private func shouldBypassCapabilityPreflight(for command: TVCommand) -> Bool {
+        switch command {
+        case .volumeUp, .volumeDown, .setVolume, .mute:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func parsePlainEnglishCommand(from normalized: String) -> ParsedPlainCommand? {
         let numbers = normalized.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
 
@@ -4329,6 +5333,9 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
         if normalized.contains("menu") {
             return .command(.menu)
+        }
+        if normalized.contains("search") || normalized.contains("find") {
+            return .command(.search)
         }
         if normalized.contains("select") || normalized.contains("ok") || normalized.contains("enter") {
             return .command(.select)
@@ -4391,7 +5398,7 @@ final class TVRemoteAppViewModel: ObservableObject {
 
     private func isCommandAllowedInCaregiverMode(_ command: TVCommand) -> Bool {
         switch command {
-        case .powerOn, .powerOff, .volumeUp, .volumeDown, .setVolume, .mute, .home, .back, .select:
+        case .powerOn, .powerOff, .volumeUp, .volumeDown, .setVolume, .mute, .home, .back, .select, .search:
             return true
         case .launchApp:
             return true
@@ -4543,7 +5550,7 @@ final class TVRemoteAppViewModel: ObservableObject {
 
     private func requiredCapability(for command: TVCommand) -> TVCapability? {
         switch command {
-        case .up, .down, .left, .right, .select, .menu:
+        case .up, .down, .left, .right, .select, .menu, .search:
             return .dpad
         case .back:
             return .back
@@ -4643,7 +5650,35 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
 
         let message = error.userFacingMessage.lowercased()
-        return message.contains("cancelled") || message.contains("canceled")
+        return message.contains("cancelled")
+            || message.contains("canceled")
+            || message.contains("pairing ended before completion")
+    }
+
+    private static func connectionChangeHint(forFailureMessage message: String) -> String {
+        let normalized = message.lowercased()
+
+        if normalized.contains("local network") || normalized.contains("permission") {
+            return "Local Network access is restricted. Re-enable it in iOS Settings."
+        }
+        if normalized.contains("pairing")
+            || normalized.contains("cancelled")
+            || normalized.contains("canceled") {
+            return "Pairing prompt likely timed out or was dismissed on the TV."
+        }
+        if normalized.contains("same wi-fi")
+            || normalized.contains("multicast")
+            || normalized.contains("isolation") {
+            return "iPhone and TV may be on isolated networks or different Wi-Fi segments."
+        }
+        if normalized.contains("not connected")
+            || normalized.contains("unreachable")
+            || normalized.contains("3000")
+            || normalized.contains("3001") {
+            return "TV may be off, asleep, or changed to a different IP address."
+        }
+
+        return "Likely network change or TV power state change."
     }
 
     private static func analyticsSafe(_ value: String, maxLength: Int = 72) -> String {

@@ -37,6 +37,7 @@ protocol TVController: AnyObject {
     var onDevicesChanged: (([TVDevice]) -> Void)? { get set }
     var onKnownDevicesChanged: (([TVDevice]) -> Void)? { get set }
     var onStateChanged: ((TVConnectionState) -> Void)? { get set }
+    var onPointerTransportMetrics: ((TVPointerTransportMetrics) -> Void)? { get set }
 
     var currentDevice: TVDevice? { get }
     var knownDevices: [TVDevice] { get }
@@ -50,6 +51,8 @@ protocol TVController: AnyObject {
 
     func disconnect()
     func send(command: TVCommand) async throws
+    func sendPointerDelta(dx: Double, dy: Double, inputTimestamp: TimeInterval)
+    func sendPointerClick() async throws
     func fetchLaunchApps() async -> [TVAppShortcut]
     func fetchInputSources() async -> [TVInputSource]
     func fetchVolumeState() async -> TVVolumeState?

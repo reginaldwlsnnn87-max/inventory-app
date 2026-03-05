@@ -4,7 +4,15 @@ import UIKit
 struct RemoteControlView: View {
     @ObservedObject var viewModel: TVRemoteAppViewModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @AppStorage("tvremote.ui.has_seen_gesture_hint.v1") private var hasSeenGestureHint = false
     @State private var isAdvancedControlsPresented = false
+    @State private var isMoreControlsPresented = false
+    @State private var isDeviceDetailsPresented = false
+    @State private var isVolumePanelPresented = false
+    @State private var isControlModesPresented = false
+    @State private var isPowerConfirmationPresented = false
+    @State private var showsDiagnosticsOnDeviceDetails = false
+    @State private var showGestureHint = false
     @State private var advancedInitialSection: AdvancedSection = .watching
     @State private var isPowerToolsExpanded = false
     @State private var isQuickScenesExpanded = false
@@ -128,18 +136,25 @@ struct RemoteControlView: View {
         return isNarrowPhone ? 22 : 24
     }
 
+    /*
+     Progressive Disclosure Remote (v1 redesign)
+     - Primary: minimal header, one hero control surface, compact essentials dock.
+     - Secondary: volume sheet, device details, and a compact "More" controls sheet.
+     - Advanced: existing deep tools remain in the advanced sheet for power users.
+
+     Old -> New mapping
+     - Header diagnostics / RTT / IP -> Device Details sheet (tap header) + long-press diagnostics.
+     - Smart Mode + App Profile card -> More Controls sheet.
+     - Large Essentials grid -> compact Essentials Dock + Audio sheet.
+     - Scene / AI / Command heavy panels -> More Controls sheet + existing Advanced sheet.
+     - Quick Launch / Input switchers -> kept as dedicated sheets, opened from More.
+     */
     var body: some View {
         ZStack {
             background
 
             ScrollView(showsIndicators: false) {
-                Group {
-                    if viewModel.isCaregiverModeEnabled {
-                        caregiverHome
-                    } else {
-                        standardHome
-                    }
-                }
+                progressiveHome
                 .frame(maxWidth: contentMaxWidth)
                 .padding(.horizontal, contentHorizontalPadding)
                 .padding(.top, contentTopPadding)
@@ -157,19 +172,67 @@ struct RemoteControlView: View {
                     }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !viewModel.isCaregiverModeEnabled {
-                proDock
-            }
-        }
         .sheet(isPresented: $viewModel.isQuickLaunchSheetPresented) {
             QuickLaunchSheet(viewModel: viewModel)
         }
         .sheet(isPresented: $viewModel.isInputPickerPresented) {
             InputSwitcherSheet(viewModel: viewModel)
         }
+        .sheet(isPresented: $isDeviceDetailsPresented) {
+            DeviceDetailsSheet(
+                viewModel: viewModel,
+                startsWithDiagnosticsVisible: showsDiagnosticsOnDeviceDetails
+            )
+        }
+        .sheet(isPresented: $isVolumePanelPresented) {
+            volumePanelSheet
+        }
+        .sheet(isPresented: $isMoreControlsPresented) {
+            MoreControlsSheet(
+                viewModel: viewModel,
+                usesSwipePad: Binding(
+                    get: { viewModel.usesSwipePad },
+                    set: { viewModel.usesSwipePad = $0 }
+                ),
+                openAdvanced: {
+                    openAdvancedControls(.watching)
+                }
+            )
+        }
         .sheet(isPresented: $isAdvancedControlsPresented) {
             advancedControlsSheet
+        }
+        .confirmationDialog("Control Modes", isPresented: $isControlModesPresented) {
+            Button("Swipe Surface") {
+                Haptics.tap()
+                viewModel.usesSwipePad = true
+            }
+            Button("Action Ring") {
+                Haptics.tap()
+                viewModel.usesSwipePad = false
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Choose your primary control mode.")
+        }
+        .alert("Power", isPresented: $isPowerConfirmationPresented) {
+            if viewModel.supportsPowerControls {
+                Button("Power Off", role: .destructive) {
+                    Haptics.tap()
+                    viewModel.pulseOptimisticControl("power")
+                    viewModel.powerOffTV()
+                }
+            }
+            if viewModel.canAttemptPowerOn {
+                Button("Power On") {
+                    Haptics.tap()
+                    viewModel.pulseOptimisticControl("power")
+                    viewModel.powerOnTV()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Choose a power action for your TV.")
         }
         .alert("What Are You Watching?", isPresented: $isNowPlayingTitleEditorPresented) {
             TextField("e.g. Madea", text: $nowPlayingTitleDraft)
@@ -184,6 +247,374 @@ struct RemoteControlView: View {
         } message: {
             Text(viewModel.nowPlayingManualCaptureHint)
         }
+        .onAppear {
+            if !hasSeenGestureHint {
+                showGestureHint = true
+            }
+            if !viewModel.isCaregiverModeEnabled {
+                viewModel.usesSwipePad = true
+            }
+        }
+        .onChange(of: viewModel.isCaregiverModeEnabled) { _, enabled in
+            if !enabled && !viewModel.usesSwipePad {
+                viewModel.usesSwipePad = true
+            }
+        }
+    }
+
+    private var progressiveHome: some View {
+        VStack(spacing: contentSectionSpacing) {
+            RemoteHeaderView(
+                deviceName: viewModel.activeDeviceName,
+                statusText: viewModel.statusText,
+                statusColor: viewModel.connectionState.statusColor,
+                appAccessory: headerAppAccessory,
+                isEnhanceStyle: viewModel.isSimpleModeActive,
+                onDetailsTap: {
+                    Haptics.tap()
+                    showsDiagnosticsOnDeviceDetails = false
+                    isDeviceDetailsPresented = true
+                },
+                onMoreTap: {
+                    Haptics.tap()
+                    isMoreControlsPresented = true
+                },
+                onDiagnosticsLongPress: {
+                    Haptics.tap()
+                    showsDiagnosticsOnDeviceDetails = true
+                    isDeviceDetailsPresented = true
+                }
+            )
+
+            if viewModel.supportsControls {
+                LivePreviewBannerView(preview: viewModel.livePreviewState)
+            }
+
+            if viewModel.supportsControls, !viewModel.continueWatchingItems.isEmpty {
+                ContinueWatchingDashboardView(
+                    items: viewModel.continueWatchingItems,
+                    onResume: { item in
+                        viewModel.resumeContinueWatching(item)
+                    }
+                )
+            }
+
+            if !viewModel.supportsControls {
+                connectionRecoveryCard
+            }
+
+            TrackpadControl(
+                usesSwipeMode: viewModel.usesSwipePad,
+                isEnabled: viewModel.supportsDirectionalPad,
+                showGestureHint: showGestureHint,
+                smartPlaybackControlEnabled: viewModel.smartPlaybackControlEnabled,
+                playbackLikelyActive: viewModel.pointerPlaybackLikelyActive,
+                pointerInputMetrics: viewModel.pointerInputMetrics,
+                pointerTransportMetrics: viewModel.pointerTransportMetrics,
+                cursorProfile: viewModel.selectedTrackpadProfile,
+                showsDeveloperOverlay: viewModel.developerModeEnabled,
+                onDirection: { command in
+                    markGestureHintSeen()
+                    viewModel.send(command)
+                },
+                onSelect: {
+                    markGestureHintSeen()
+                    if viewModel.usesSwipePad {
+                        viewModel.sendSelectFromPointerSurface()
+                    } else {
+                        viewModel.send(.select)
+                    }
+                },
+                onPointerDelta: { delta, timestamp in
+                    markGestureHintSeen()
+                    viewModel.sendPointerDelta(delta, inputTimestamp: timestamp)
+                },
+                onScrubCommand: { command in
+                    markGestureHintSeen()
+                    viewModel.sendPlaybackScrubCommand(command)
+                },
+                onInputPipelineMetrics: { metrics in
+                    viewModel.updatePointerInputMetrics(metrics)
+                },
+                onOpenModes: {
+                    isControlModesPresented = true
+                }
+            )
+            .opacity(viewModel.supportsControls ? 1 : 0.46)
+            .allowsHitTesting(viewModel.supportsControls)
+
+            if viewModel.supportsControls, !viewModel.dynamicAppControls.isEmpty {
+                dynamicAppControlsDeck
+            }
+
+            EssentialsDockView(
+                isEnabled: viewModel.supportsControls,
+                supportsBack: viewModel.supportsBackCommand,
+                supportsHome: viewModel.supportsHomeCommand,
+                supportsVolume: viewModel.supportsVolumeControls,
+                supportsPower: viewModel.supportsPowerControls || viewModel.canAttemptPowerOn,
+                isMuted: viewModel.isMuted,
+                activeCommandKeys: viewModel.optimisticCommandKeys,
+                onBack: {
+                    viewModel.send(.back)
+                },
+                onHome: {
+                    viewModel.send(.home)
+                },
+                onPlayPause: {
+                    viewModel.pulseOptimisticControl("play_pause")
+                    runPrimaryPlayPause()
+                },
+                onVolume: {
+                    isVolumePanelPresented = true
+                },
+                onPower: {
+                    viewModel.pulseOptimisticControl("power")
+                    isPowerConfirmationPresented = true
+                },
+                onMore: {
+                    isMoreControlsPresented = true
+                },
+                onSwipeUp: {
+                    isMoreControlsPresented = true
+                }
+            )
+            .opacity(viewModel.supportsControls ? 1 : 0.46)
+            .allowsHitTesting(viewModel.supportsControls)
+        }
+        #if DEBUG
+        .overlay(alignment: .topTrailing) {
+            if viewModel.developerModeEnabled {
+                debugTelemetryHUD
+                    .padding(.top, 78)
+                    .padding(.trailing, 10)
+            }
+        }
+        #endif
+    }
+
+    #if DEBUG
+    private var debugTelemetryHUD: some View {
+        let connection = viewModel.diagnosticsSnapshot.connectionTimingTelemetry
+        let pointerInput = viewModel.pointerInputMetrics
+        let pointerTransport = viewModel.pointerTransportMetrics
+
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("Debug Telemetry")
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+            Text("D \(formatMetric(connection.lastDiscoveryMs)) C \(formatMetric(connection.lastConnectMs)) R \(formatMetric(connection.lastReconnectMs))")
+            Text("p50/p95 \(formatMetric(connection.p50ConnectMs))/\(formatMetric(connection.p95ConnectMs)) • n\(connection.connectSampleCount)")
+            Text("Ptr \(pointerInput.moveOutputPerSecond, specifier: "%.0f")/s → Net \(pointerTransport.sendPerSecond, specifier: "%.0f")/s")
+            Text("Delay \(pointerTransport.averageDelayMs, specifier: "%.0f")ms • \(viewModel.smartPlaybackControlEnabled ? "Smart" : "Normal")")
+        }
+        .font(.system(size: 9, weight: .semibold, design: .rounded))
+        .foregroundStyle(Color.white.opacity(0.92))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.black.opacity(0.68))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+                )
+        )
+    }
+
+    private func formatMetric(_ value: Int?) -> String {
+        guard let value else { return "N/A" }
+        return "\(value)ms"
+    }
+    #endif
+
+    private var connectionRecoveryCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(RemoteTheme.accentSoft)
+                Text("Remote Paused")
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textPrimary)
+            }
+
+            Text(viewModel.connectionState.detailCopy)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(RemoteTheme.textSecondary)
+                .lineLimit(2)
+
+            if let whatChanged = viewModel.connectionWhatChangedHint {
+                Text("What changed: \(whatChanged)")
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                Button("Reconnect") {
+                    Haptics.tap()
+                    viewModel.reconnectCurrentTV()
+                }
+                .buttonStyle(RemoteAccentButtonStyle())
+
+                Button("Choose TV") {
+                    Haptics.tap()
+                    viewModel.isDevicePickerPresented = true
+                }
+                .buttonStyle(RemoteSecondaryButtonStyle())
+
+                Button("Troubleshoot") {
+                    Haptics.tap()
+                    viewModel.runFixMyTVWorkflow()
+                }
+                .buttonStyle(RemoteSecondaryButtonStyle())
+            }
+        }
+        .padding(14)
+        .background(cardBackground)
+    }
+
+    private var headerAppAccessory: AnyView? {
+        guard let app = currentNowPlayingShortcut else { return nil }
+        return AnyView(TVAppIconView(app: app, size: isNarrowPhone ? 24 : 26))
+    }
+
+    private var volumePanelSheet: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                HStack(spacing: 10) {
+                    RepeatingCommandButton(action: { viewModel.volumeDownFromUI() }) {
+                        Label("Down", systemImage: "speaker.minus.fill")
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                    }
+                    .buttonStyle(RemoteSecondaryButtonStyle())
+                    .disabled(!viewModel.supportsVolumeControls)
+
+                    Button {
+                        Haptics.tap()
+                        viewModel.toggleMute()
+                    } label: {
+                        Label(viewModel.isMuted ? "Unmute" : "Mute", systemImage: viewModel.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                    }
+                    .buttonStyle(RemoteAccentButtonStyle())
+                    .disabled(!viewModel.supportsVolumeControls)
+
+                    RepeatingCommandButton(action: { viewModel.volumeUpFromUI() }) {
+                        Label("Up", systemImage: "speaker.plus.fill")
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                    }
+                    .buttonStyle(RemoteSecondaryButtonStyle())
+                    .disabled(!viewModel.supportsVolumeControls)
+                }
+
+                HStack(spacing: 10) {
+                    Image(systemName: "speaker.fill")
+                        .foregroundStyle(RemoteTheme.textSecondary)
+                    Slider(
+                        value: Binding(
+                            get: { viewModel.volumeLevel },
+                            set: { viewModel.setVolumeLevel($0) }
+                        ),
+                        in: 0 ... 100,
+                        step: 1,
+                        onEditingChanged: { isEditing in
+                            viewModel.setVolumeSliderEditing(isEditing)
+                        }
+                    )
+                    .tint(RemoteTheme.accentSoft)
+                    .disabled(!viewModel.supportsVolumeControls)
+
+                    Text("\(Int(viewModel.volumeLevel.rounded()))%")
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(RemoteTheme.textPrimary)
+                        .frame(width: 44, alignment: .trailing)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(18)
+            .navigationTitle("Audio")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        isVolumePanelPresented = false
+                    }
+                }
+            }
+        }
+        .presentationDetents([.fraction(0.30), .medium])
+    }
+
+    private var dynamicAppControlsDeck: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label(viewModel.appContextHeaderText, systemImage: "wand.and.stars")
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textPrimary)
+                Spacer(minLength: 0)
+                Text(viewModel.appContextSubtitleText)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            ActionButtonRow(items: viewModel.dynamicAppControls.map { control in
+                ActionButtonRow.Item(
+                    id: control.id,
+                    title: control.title,
+                    systemImage: control.iconSystemName,
+                    isAccent: control.isAccent,
+                    isEnabled: viewModel.supportsControls && !viewModel.isRunningAppProfileMacro
+                ) {
+                    viewModel.runDynamicAppControl(control)
+                }
+            })
+
+            if viewModel.isRunningAppProfileMacro {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Running dynamic control…")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(RemoteTheme.textSecondary)
+                }
+            }
+        }
+        .padding(12)
+        .background(cardBackground)
+    }
+
+    private func markGestureHintSeen() {
+        if showGestureHint {
+            withAnimation(.easeOut(duration: 0.22)) {
+                showGestureHint = false
+            }
+        }
+        if !hasSeenGestureHint {
+            hasSeenGestureHint = true
+        }
+    }
+
+    private func runPrimaryPlayPause() {
+        if let dynamicControl = viewModel.dynamicAppControls.first(where: {
+            let token = "\($0.id) \($0.title)".lowercased()
+            return token.contains("play_pause") || token.contains("play/pause")
+        }) {
+            viewModel.runDynamicAppControl(dynamicControl)
+            return
+        }
+
+        if let playPauseMacro = viewModel.appAwareControls.first(where: {
+            let token = "\($0.id) \($0.title)".lowercased()
+            return token.contains("play_pause") || token.contains("play/pause")
+        }) {
+            viewModel.runAppProfileMacro(playPauseMacro)
+            return
+        }
+        viewModel.send(.select)
     }
 
     private var standardHome: some View {
@@ -211,6 +642,7 @@ struct RemoteControlView: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(spacing: contentSectionSpacing) {
                     smartControlHero
+                    appAwareControlsDeck
                     controlSurface
                 }
                 .frame(maxWidth: .infinity)
@@ -221,6 +653,7 @@ struct RemoteControlView: View {
         } else {
             VStack(spacing: contentSectionSpacing) {
                 smartControlHero
+                appAwareControlsDeck
                 controlSurface
                 focusedEssentialsDeck
             }
@@ -438,6 +871,12 @@ struct RemoteControlView: View {
                             .font(.system(size: 9, weight: .semibold, design: .rounded))
                             .foregroundStyle(RemoteTheme.textSecondary)
                             .lineLimit(1)
+                        if let hint = viewModel.fixMyTVWhatChangedHint {
+                            Text("What changed: \(hint)")
+                                .font(.system(size: 9, weight: .medium, design: .rounded))
+                                .foregroundStyle(RemoteTheme.textSecondary.opacity(0.95))
+                                .lineLimit(2)
+                        }
                     }
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -613,6 +1052,89 @@ struct RemoteControlView: View {
         .background(cardBackground)
     }
 
+    @ViewBuilder
+    private var appAwareControlsDeck: some View {
+        let controls = viewModel.appAwareControls
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Text(viewModel.appAwareControlsTitle)
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textPrimary)
+
+                Spacer(minLength: 8)
+
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { viewModel.selectedAppProfile },
+                        set: { viewModel.setSelectedAppProfile($0) }
+                    )
+                ) {
+                    ForEach(viewModel.appProfileSelections) { selection in
+                        Text(selection.title).tag(selection)
+                    }
+                }
+                .pickerStyle(.menu)
+                .tint(RemoteTheme.textPrimary)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .accessibilityLabel("Active app profile")
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                Text(viewModel.appAwareControlsSubtitle)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                Text("Timing \(viewModel.selectedAppMacroTimingLabel)")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
+            }
+
+            if controls.isEmpty {
+                Text("Pick a profile to show app-specific quick actions.")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
+                    .lineLimit(2)
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2), spacing: 8) {
+                    ForEach(Array(controls.prefix(4))) { control in
+                        contextControlButton(
+                            title: control.title,
+                            symbol: control.iconSystemName,
+                            accented: control.isAccent
+                        ) {
+                            viewModel.runAppProfileMacro(control)
+                        }
+                    }
+                }
+                .allowsHitTesting(viewModel.supportsControls && !viewModel.isRunningAppProfileMacro)
+                .opacity((viewModel.supportsControls && !viewModel.isRunningAppProfileMacro) ? 1 : 0.45)
+            }
+
+            if viewModel.isRunningAppProfileMacro {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Running profile macro...")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(RemoteTheme.textSecondary)
+                }
+            }
+
+            if let appName = viewModel.nowPlayingState?.appName, !appName.isEmpty {
+                Text("Optimized for \(appName).")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(isNarrowPhone ? 12 : 14)
+        .background(cardBackground)
+    }
+
     private var focusedEssentialsDeck: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -630,7 +1152,7 @@ struct RemoteControlView: View {
                     accented: false,
                     isEnabled: viewModel.supportsVolumeControls
                 ) {
-                    viewModel.send(.volumeDown)
+                    viewModel.volumeDownFromUI()
                 }
 
                 focusedActionButton(
@@ -648,7 +1170,7 @@ struct RemoteControlView: View {
                     accented: false,
                     isEnabled: viewModel.supportsVolumeControls
                 ) {
-                    viewModel.send(.volumeUp)
+                    viewModel.volumeUpFromUI()
                 }
             }
 
@@ -695,6 +1217,7 @@ struct RemoteControlView: View {
                         .frame(maxWidth: .infinity, minHeight: essentialsButtonHeight - 2)
                 }
                 .buttonStyle(RemoteSecondaryButtonStyle())
+                .disabled(viewModel.isRunningSmartScene)
                 .accessibilityLabel("Run scene \(quickScene.name)")
             } else {
                 Button {
@@ -740,6 +1263,7 @@ struct RemoteControlView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(RemoteAccentButtonStyle())
+                .disabled(viewModel.isRunningSmartScene)
             } else if let firstScene = viewModel.smartScenes.first {
                 Button {
                     Haptics.tap()
@@ -750,6 +1274,7 @@ struct RemoteControlView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(RemoteAccentButtonStyle())
+                .disabled(viewModel.isRunningSmartScene)
             } else {
                 Button {
                     Haptics.tap()
@@ -1206,7 +1731,7 @@ struct RemoteControlView: View {
     private var compactVolumePanel: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
-                RepeatingCommandButton(action: { viewModel.send(.volumeDown) }) {
+                RepeatingCommandButton(action: { viewModel.volumeDownFromUI() }) {
                     Label("Vol -", systemImage: "speaker.minus.fill")
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                         .frame(maxWidth: .infinity, minHeight: 48)
@@ -1225,7 +1750,7 @@ struct RemoteControlView: View {
                 .buttonStyle(RemoteAccentButtonStyle())
                 .accessibilityLabel(viewModel.isMuted ? "Unmute TV" : "Mute TV")
 
-                RepeatingCommandButton(action: { viewModel.send(.volumeUp) }) {
+                RepeatingCommandButton(action: { viewModel.volumeUpFromUI() }) {
                     Label("Vol +", systemImage: "speaker.plus.fill")
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                         .frame(maxWidth: .infinity, minHeight: 48)
@@ -1399,6 +1924,7 @@ struct RemoteControlView: View {
                                 .frame(width: 138, height: 62, alignment: .topLeading)
                             }
                             .buttonStyle(RemoteSecondaryButtonStyle())
+                            .disabled(viewModel.isRunningSmartScene)
                             .accessibilityLabel("Run scene \(scene.name)")
                         }
                     }
@@ -1725,7 +2251,7 @@ struct RemoteControlView: View {
                     },
                     onSelect: {
                         Haptics.tap()
-                        viewModel.send(.select)
+                        viewModel.sendSelectFromPointerSurface()
                     },
                     onTwoFingerScroll: { command in
                         Haptics.tap()
@@ -2371,7 +2897,7 @@ struct RemoteControlView: View {
                 isEnabled: viewModel.supportsVolumeControls,
                 style: .secondary
             ) {
-                viewModel.send(.volumeDown)
+                viewModel.volumeDownFromUI()
             }
 
             caregiverLargeButton(
@@ -2389,7 +2915,7 @@ struct RemoteControlView: View {
                 isEnabled: viewModel.supportsVolumeControls,
                 style: .secondary
             ) {
-                viewModel.send(.volumeUp)
+                viewModel.volumeUpFromUI()
             }
         }
         .padding(16)
@@ -2568,6 +3094,7 @@ struct RemoteControlView: View {
                                 .frame(width: 150, height: 72, alignment: .topLeading)
                             }
                             .buttonStyle(RemoteSecondaryButtonStyle())
+                            .disabled(viewModel.isRunningSmartScene)
                             .accessibilityLabel("Run scene \(scene.name)")
                         }
                     }
@@ -2694,7 +3221,7 @@ struct RemoteControlView: View {
                 .foregroundStyle(RemoteTheme.textPrimary)
 
             HStack(spacing: 12) {
-                RepeatingCommandButton(action: { viewModel.send(.volumeDown) }) {
+                RepeatingCommandButton(action: { viewModel.volumeDownFromUI() }) {
                     VStack(spacing: 6) {
                         Image(systemName: "speaker.minus.fill")
                             .font(.system(size: 16, weight: .bold))
@@ -2721,7 +3248,7 @@ struct RemoteControlView: View {
                 .buttonStyle(RemoteAccentButtonStyle())
                 .accessibilityLabel(viewModel.isMuted ? "Unmute TV" : "Mute TV")
 
-                RepeatingCommandButton(action: { viewModel.send(.volumeUp) }) {
+                RepeatingCommandButton(action: { viewModel.volumeUpFromUI() }) {
                     VStack(spacing: 6) {
                         Image(systemName: "speaker.plus.fill")
                             .font(.system(size: 16, weight: .bold))

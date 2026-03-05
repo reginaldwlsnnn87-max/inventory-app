@@ -4,6 +4,11 @@ enum RemoteTheme {
     static let backgroundTop = Color(red: 0.04, green: 0.05, blue: 0.08)
     static let backgroundMid = Color(red: 0.06, green: 0.08, blue: 0.13)
     static let backgroundBottom = Color(red: 0.015, green: 0.025, blue: 0.045)
+    static let background = LinearGradient(
+        colors: [backgroundTop, backgroundMid, backgroundBottom],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
 
     static let card = Color(red: 0.13, green: 0.15, blue: 0.22).opacity(0.90)
     static let cardStrong = Color(red: 0.16, green: 0.18, blue: 0.26).opacity(0.95)

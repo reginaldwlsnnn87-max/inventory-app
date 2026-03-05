@@ -31,17 +31,17 @@ enum TVConnectionState: Equatable {
     var detailCopy: String {
         switch self {
         case .idle:
-            return "Ready to scan for nearby TVs."
+            return "Ready when you are."
         case .scanning:
-            return "Searching your local network."
+            return "Looking for TVs on your local network."
         case let .discovered(count):
-            return count == 0 ? "No TVs found yet." : "Select a TV to connect."
+            return count == 0 ? "No TVs yet. Keep searching for a moment." : "Select a TV to connect."
         case .pairing:
-            return "Approve pairing on your LG TV."
+            return "Approve pairing on your TV to finish setup."
         case .connected:
-            return "Remote commands are live."
+            return "Remote commands are ready."
         case .reconnecting:
-            return "Trying to restore your TV connection."
+            return "Restoring your TV connection."
         case let .failed(message):
             return message
         }
@@ -89,4 +89,3 @@ struct TVConnectionStateMachine {
         return state
     }
 }
-

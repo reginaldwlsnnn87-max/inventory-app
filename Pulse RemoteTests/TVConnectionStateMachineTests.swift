@@ -1,5 +1,5 @@
 import XCTest
-@testable import inventory_app
+@testable import Pulse_Remote
 
 final class TVConnectionStateMachineTests: XCTestCase {
     func testStateMachineTransitionOrderForHappyPath() {
@@ -22,4 +22,3 @@ final class TVConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(machine.transition(.beginReconnect(device)), .reconnecting(device: device))
     }
 }
-

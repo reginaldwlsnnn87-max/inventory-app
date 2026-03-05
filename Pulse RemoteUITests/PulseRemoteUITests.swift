@@ -15,7 +15,7 @@ final class InventoryAppUITests: XCTestCase {
         let app = makeSeededApp()
         app.launch()
 
-        openExceptionFeed(in: app)
+        try openExceptionFeed(in: app)
 
         let runNextButtonByID = app.buttons["exceptionfeed.runNextQueueStep"]
         let runNextButtonByLabel = app.buttons["Run Next Queue Step"]
@@ -53,7 +53,7 @@ final class InventoryAppUITests: XCTestCase {
         let app = makeSeededApp()
         app.launch()
 
-        openExceptionFeed(in: app)
+        try openExceptionFeed(in: app)
 
         let createDraftButtonByID = app.buttons["exceptionfeed.createCriticalDraftPOs"]
         let createDraftButtonByLabel = app.buttons["Create Draft POs From Critical"]
@@ -117,7 +117,7 @@ final class InventoryAppUITests: XCTestCase {
         return app
     }
 
-    private func openExceptionFeed(in app: XCUIApplication) {
+    private func openExceptionFeed(in app: XCUIApplication) throws {
         if waitForExceptionFeedVisible(in: app, timeout: 1) {
             return
         }
@@ -135,10 +135,16 @@ final class InventoryAppUITests: XCTestCase {
         } else {
             let inventoryVisible = app.navigationBars["Inventory"].exists
             let authVisible = app.navigationBars["Inventory Cloud"].exists
-            XCTFail(
-                "Quick Actions button not found. inventoryVisible=\(inventoryVisible), authVisible=\(authVisible)\n\(app.debugDescription)"
-            )
-            return
+            if isPulseRemoteShellVisible(in: app) {
+                throw XCTSkip(
+                    "Inventory quick actions are not available in the Pulse Remote shell. Skipping legacy inventory UI flow."
+                )
+            } else {
+                XCTFail(
+                    "Quick Actions button not found. inventoryVisible=\(inventoryVisible), authVisible=\(authVisible)\n\(app.debugDescription)"
+                )
+                return
+            }
         }
 
         let exceptionFeedRowByID = app.buttons["quickactions.row.exceptionFeed"]
@@ -168,6 +174,11 @@ final class InventoryAppUITests: XCTestCase {
                     "Fallback navigation to Exception Feed failed.\n\(app.debugDescription)"
                 )
                 return
+            }
+            if isPulseRemoteShellVisible(in: app) {
+                throw XCTSkip(
+                    "Exception Feed shortcut is not exposed in the Pulse Remote shell. Skipping legacy inventory UI flow."
+                )
             }
             XCTFail("Exception Feed row not found.\n\(app.debugDescription)")
             return
@@ -216,5 +227,11 @@ final class InventoryAppUITests: XCTestCase {
             || app.buttons["Create Draft POs From Critical"].exists
             || app.buttons["exceptionfeed.runNextQueueStep"].exists
             || app.buttons["Run Next Queue Step"].exists
+    }
+
+    private func isPulseRemoteShellVisible(in app: XCUIApplication) -> Bool {
+        app.buttons["Remote"].exists
+            && app.buttons["Enhance"].exists
+            && app.buttons["Settings"].exists
     }
 }

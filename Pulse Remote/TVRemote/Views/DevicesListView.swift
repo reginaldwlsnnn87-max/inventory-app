@@ -90,6 +90,32 @@ struct DevicesListView: View {
                     }
                 }
 
+                Section("Controls") {
+                    Toggle(
+                        "Phone Buttons for TV Volume",
+                        isOn: Binding(
+                            get: { viewModel.phoneButtonsTVVolumeEnabled },
+                            set: { viewModel.setPhoneButtonsTVVolumeEnabled($0) }
+                        )
+                    )
+
+                    Text("When connected, use your iPhone volume buttons to control TV volume while the app is open.")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    Picker(
+                        "Macro Timing",
+                        selection: Binding(
+                            get: { viewModel.selectedAppMacroTiming },
+                            set: { viewModel.setSelectedAppMacroTiming($0) }
+                        )
+                    ) {
+                        ForEach(viewModel.appMacroTimingOptions) { timing in
+                            Text(timing.title).tag(timing)
+                        }
+                    }
+                }
+
                 Section("More Tools") {
                     Toggle(
                         "Show Advanced Tools",
@@ -208,6 +234,7 @@ struct DevicesListView: View {
                             ForEach(viewModel.smartScenes) { scene in
                                 SmartSceneRow(
                                     scene: scene,
+                                    isRunDisabled: viewModel.isRunningSmartScene,
                                     runAction: {
                                         viewModel.runSmartScene(scene)
                                     },
@@ -374,6 +401,26 @@ struct DevicesListView: View {
                             value: "\(viewModel.diagnosticsSnapshot.pingFailureCount)"
                         )
                         DiagnosticsValueRow(
+                            label: "Discovery Time",
+                            value: diagnosticsDiscoveryTimingText
+                        )
+                        DiagnosticsValueRow(
+                            label: "Connect Time",
+                            value: diagnosticsConnectTimingText
+                        )
+                        DiagnosticsValueRow(
+                            label: "Reconnect Time",
+                            value: diagnosticsReconnectTimingText
+                        )
+                        DiagnosticsValueRow(
+                            label: "Avg Connect Time",
+                            value: diagnosticsAverageConnectTimingText
+                        )
+                        DiagnosticsValueRow(
+                            label: "Connect P50/P95",
+                            value: diagnosticsConnectPercentilesText
+                        )
+                        DiagnosticsValueRow(
                             label: "Last Auto-Recovery",
                             value: diagnosticsLastAutoRecoveryText
                         )
@@ -437,7 +484,7 @@ struct DevicesListView: View {
                         }
                         .padding(.vertical, 2)
 
-                        Text("Growth Funnel: \(viewModel.growthFunnelSummary)")
+                        Text(viewModel.premiumInlinePitchText)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 2)
@@ -530,6 +577,31 @@ struct DevicesListView: View {
         return lastAutoRecoveryAt.formatted(date: .abbreviated, time: .shortened)
     }
 
+    private var diagnosticsDiscoveryTimingText: String {
+        formatTiming(viewModel.diagnosticsSnapshot.connectionTimingTelemetry.lastDiscoveryMs)
+    }
+
+    private var diagnosticsConnectTimingText: String {
+        formatTiming(viewModel.diagnosticsSnapshot.connectionTimingTelemetry.lastConnectMs)
+    }
+
+    private var diagnosticsReconnectTimingText: String {
+        formatTiming(viewModel.diagnosticsSnapshot.connectionTimingTelemetry.lastReconnectMs)
+    }
+
+    private var diagnosticsAverageConnectTimingText: String {
+        formatTiming(viewModel.diagnosticsSnapshot.connectionTimingTelemetry.averageConnectMs)
+    }
+
+    private var diagnosticsConnectPercentilesText: String {
+        let telemetry = viewModel.diagnosticsSnapshot.connectionTimingTelemetry
+        guard let p50 = telemetry.p50ConnectMs,
+              let p95 = telemetry.p95ConnectMs else {
+            return "N/A"
+        }
+        return "\(p50)ms / \(p95)ms (\(telemetry.connectSampleCount) samples)"
+    }
+
     private var diagnosticsCommandLatencyText: String {
         let telemetry = viewModel.diagnosticsSnapshot.commandLatencyTelemetry
         guard let average = telemetry.averageLatencyMs,
@@ -565,6 +637,11 @@ struct DevicesListView: View {
 
         let command = telemetry.lastCommandKey ?? "unknown"
         return "\(command) • \(latency)ms • \(status)"
+    }
+
+    private func formatTiming(_ value: Int?) -> String {
+        guard let value else { return "N/A" }
+        return "\(value)ms"
     }
 }
 
@@ -729,6 +806,7 @@ private struct AutomationRuleRow: View {
 
 private struct SmartSceneRow: View {
     let scene: TVSmartScene
+    let isRunDisabled: Bool
     let runAction: () -> Void
     let removeAction: () -> Void
 
@@ -753,6 +831,7 @@ private struct SmartSceneRow: View {
                 Button("Run", action: runAction)
                     .font(.system(size: 12, weight: .semibold))
                     .buttonStyle(.bordered)
+                    .disabled(isRunDisabled)
             }
 
             if let lastRunAt = scene.lastRunAt {
