@@ -522,6 +522,16 @@ final class LGWebOSSocketClient {
             }
         } catch {
             // Pointer movement is best-effort: avoid blocking UI input due to transient socket churn.
+            //
+            // IMPORTANT:
+            // If we keep `hasFreshPointerInput = true` after repeated send failures,
+            // the 60Hz pointer loop stays hot on the main actor indefinitely, which can
+            // make the entire app feel unresponsive after idle/socket expiry.
+            // Drop this frame and allow the loop to idle out; the next real gesture
+            // input will immediately restart the loop.
+            hasFreshPointerInput = false
+            pendingPointerDelta = .zero
+            pointerRemainder = .zero
             pointerLogger.debug("Pointer send dropped: \(error.localizedDescription, privacy: .public)")
         }
     }
