@@ -488,6 +488,7 @@ struct TVDiagnosticsSnapshot: Equatable {
     let reconnectAttempts: Int
     let commandRetryCount: Int
     let pingFailureCount: Int
+    let controlSendTimeoutCount: Int
     let lastAutoRecoveryAt: Date?
     let lastErrorCode: Int?
     let lastErrorMessage: String?
@@ -957,6 +958,7 @@ extension TVDiagnosticsSnapshot {
         reconnectAttempts: 0,
         commandRetryCount: 0,
         pingFailureCount: 0,
+        controlSendTimeoutCount: 0,
         lastAutoRecoveryAt: nil,
         lastErrorCode: nil,
         lastErrorMessage: nil,

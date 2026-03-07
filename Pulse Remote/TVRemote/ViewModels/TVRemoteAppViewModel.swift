@@ -237,10 +237,18 @@ final class TVRemoteAppViewModel: ObservableObject {
     private var pendingContinuousCommands: [String: TVCommand] = [:]
     private var optimisticCommandClearTasks: [String: Task<Void, Never>] = [:]
     private var lastCommandDispatchAt: Date = .distantPast
+    private var lastCommandFailureAt: Date?
+    private var commandFailureBurstWindowStartedAt: Date?
+    private var commandFailureBurstCount = 0
+    private var isCommandAutoRecoveryInFlight = false
+    private var lastCommandAutoRecoveryAt: Date = .distantPast
     private var isHealthCheckInFlight = false
     private var hasActivePaywallPresentation = false
     private let freeSmartSceneLimit = 1
     private let freeSmartSceneActionLimit = 2
+    private let commandFailureBurstWindow: TimeInterval = 5.0
+    private let commandFailureBurstThreshold = 2
+    private let commandAutoRecoveryCooldown: TimeInterval = 8.0
     private var aiPatternStats: [String: AIPatternStat] = [:]
     private var dismissedAIPatternSignatures: Set<String> = []
     private var manualNowPlayingTitlesByKey: [String: String] = [:]
@@ -1113,6 +1121,7 @@ final class TVRemoteAppViewModel: ObservableObject {
         Reconnect Attempts: \(snapshot.reconnectAttempts)
         Command Retries: \(snapshot.commandRetryCount)
         Ping Failures: \(snapshot.pingFailureCount)
+        Control Send Timeouts: \(snapshot.controlSendTimeoutCount)
         Discovery Timing: \(discoveryTiming)
         Connect Timing: \(connectTiming)
         Reconnect Timing: \(reconnectTiming)
@@ -3299,6 +3308,7 @@ final class TVRemoteAppViewModel: ObservableObject {
                 }
             case .connected:
                 self.connectionRecoveryService.reset()
+                self.resetCommandFailureTracking()
                 self.wakeReconnectTask?.cancel()
                 self.wakeReconnectTask = nil
                 self.isWakeReconnectInProgress = false
@@ -3336,6 +3346,7 @@ final class TVRemoteAppViewModel: ObservableObject {
                 }
             case .idle:
                 self.connectionRecoveryService.reset()
+                self.resetCommandFailureTracking()
                 self.wakeReconnectTask?.cancel()
                 self.wakeReconnectTask = nil
                 self.isWakeReconnectInProgress = false
@@ -3345,6 +3356,7 @@ final class TVRemoteAppViewModel: ObservableObject {
             }
 
             guard state.isConnected else {
+                self.resetCommandFailureTracking()
                 self.consecutiveHealthCheckFailures = 0
                 self.sceneCopilotContextSuggestions = []
                 self.activeAppMacroRunID = nil
@@ -5043,6 +5055,13 @@ final class TVRemoteAppViewModel: ObservableObject {
         isAutoReconnectTrackingActive = false
     }
 
+    private func resetCommandFailureTracking() {
+        lastCommandFailureAt = nil
+        commandFailureBurstWindowStartedAt = nil
+        commandFailureBurstCount = 0
+        isCommandAutoRecoveryInFlight = false
+    }
+
     private func runConnectionHealthCheckTick() async {
         guard connectionState.isConnected else {
             consecutiveHealthCheckFailures = 0
@@ -5051,10 +5070,10 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
 
         guard !isHealthCheckInFlight else { return }
-        // Avoid watchdog reconnect churn while the user is actively pressing controls.
-        if Date().timeIntervalSince(lastCommandDispatchAt) < 2.5 {
-            return
-        }
+        let now = Date()
+        let recentlyInteracting = now.timeIntervalSince(lastCommandDispatchAt) < 2.5
+        let recentlyFailing = lastCommandFailureAt.map { now.timeIntervalSince($0) < 7.0 } ?? false
+        let requiredFailures = (recentlyInteracting || recentlyFailing) ? 1 : 2
 
         isHealthCheckInFlight = true
         defer { isHealthCheckInFlight = false }
@@ -5066,10 +5085,11 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
 
         consecutiveHealthCheckFailures += 1
-        guard consecutiveHealthCheckFailures >= 2 else { return }
+        guard consecutiveHealthCheckFailures >= requiredFailures else { return }
         consecutiveHealthCheckFailures = 0
 
         isAutoReconnectTrackingActive = true
+        fixMyTVStatusMessage = "Recovering connection..."
         await controller.reconnectToLastDeviceIfPossible()
         refreshDiagnostics()
     }
@@ -5175,6 +5195,7 @@ final class TVRemoteAppViewModel: ObservableObject {
         do {
             lastCommandDispatchAt = Date()
             try await controller.send(command: command)
+            resetCommandFailureTracking()
             recordReliability(.command, success: true)
             recordGrowthEvent(
                 .commandResult,
@@ -5192,7 +5213,12 @@ final class TVRemoteAppViewModel: ObservableObject {
             refreshDiagnostics()
             return true
         } catch {
+            await registerCommandFailureIfNeeded(error: error, command: command, requiresConnection: requiresConnection)
+
             if Self.isCancellationError(error) {
+                if !connectionState.isConnected {
+                    transientErrorMessage = "Reconnecting to TV..."
+                }
                 refreshDiagnostics()
                 return false
             }
@@ -5209,6 +5235,58 @@ final class TVRemoteAppViewModel: ObservableObject {
             refreshDiagnostics()
             return false
         }
+    }
+
+    private func registerCommandFailureIfNeeded(
+        error: Error,
+        command: TVCommand,
+        requiresConnection: Bool
+    ) async {
+        guard requiresConnection else { return }
+        lastCommandFailureAt = Date()
+
+        // If command failures cluster while we still think we're connected,
+        // force a reconnect so users don't need to manually disconnect/reconnect.
+        guard connectionState.isConnected else {
+            commandFailureBurstWindowStartedAt = nil
+            commandFailureBurstCount = 0
+            return
+        }
+
+        let now = Date()
+        if let windowStart = commandFailureBurstWindowStartedAt,
+           now.timeIntervalSince(windowStart) <= commandFailureBurstWindow {
+            commandFailureBurstCount += 1
+        } else {
+            commandFailureBurstWindowStartedAt = now
+            commandFailureBurstCount = 1
+        }
+
+        guard commandFailureBurstCount >= commandFailureBurstThreshold else { return }
+        guard !isCommandAutoRecoveryInFlight else { return }
+        guard now.timeIntervalSince(lastCommandAutoRecoveryAt) >= commandAutoRecoveryCooldown else { return }
+
+        isCommandAutoRecoveryInFlight = true
+        lastCommandAutoRecoveryAt = now
+        commandFailureBurstCount = 0
+        commandFailureBurstWindowStartedAt = nil
+        isAutoReconnectTrackingActive = true
+        fixMyTVStatusMessage = "Connection looks stale. Restoring control..."
+
+        await controller.reconnectToLastDeviceIfPossible()
+        refreshDiagnostics()
+
+        if connectionState.isConnected {
+            hapticManager.reconnectSuccess()
+            fixMyTVStatusMessage = "Control restored."
+            fixMyTVWhatChangedHint = nil
+        } else {
+            fixMyTVStatusMessage = "Still reconnecting..."
+            fixMyTVWhatChangedHint = connectionWhatChangedHint
+            transientErrorMessage = errorMessage(for: error, command: command)
+        }
+
+        isCommandAutoRecoveryInFlight = false
     }
 
     private func executePlainEnglishCommand(_ text: String, fallbackToKeyboard: Bool) async -> Bool {

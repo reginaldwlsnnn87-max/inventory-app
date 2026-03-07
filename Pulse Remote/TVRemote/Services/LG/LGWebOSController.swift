@@ -42,6 +42,7 @@ final class LGWebOSController: TVController {
     private var reconnectAttemptsTotal = 0
     private var commandRetryCount = 0
     private var pingFailureCount = 0
+    private var controlSendTimeoutCount = 0
     private var immediateReconnectTask: Task<Void, Never>?
     private var immediateReconnectPolicy = ImmediateReconnectPolicy(cooldown: 1.0)
     private var lastAutoRecoveryAt: Date?
@@ -52,15 +53,18 @@ final class LGWebOSController: TVController {
     private let controlCommandTimeout: TimeInterval = 1.4
     private let stateQueryTimeout: TimeInterval = 1.9
     private let pingTimeout: TimeInterval = 1.2
-    private let silentKeepAliveInterval: TimeInterval = 22
+    // Keepalive drives unattended self-heal while the app stays open.
+    // A shorter cadence helps recover from stale sessions before users notice.
+    private let silentKeepAliveInterval: TimeInterval = 12
     private let silentKeepAliveTimeout: TimeInterval = 1.8
     private let silentKeepAliveRecoveryProbeTimeout: TimeInterval = 1.8
-    private let silentKeepAliveFailureThreshold = 4
-    private let silentKeepAliveCommandGracePeriod: TimeInterval = 6
+    private let silentKeepAliveFailureThreshold = 2
     private let launchDataTimeout: TimeInterval = 3.2
     private let metadataProbeTimeout: TimeInterval = 1.25
     private let plexMetadataTimeout: TimeInterval = 2.0
     private let plexMetadataRequestCooldown: TimeInterval = 4.0
+    private let idleCommandPreflightThreshold: TimeInterval = 65
+    private let idleCommandPreflightPingTimeout: TimeInterval = 0.65
     private let reconnectRegistrationTimeout: TimeInterval = 8.0
     private let reconnectRegistrationTimeoutWithoutClientKey: TimeInterval = 18.0
     private let pairingRegistrationTimeout: TimeInterval = 30.0
@@ -387,6 +391,8 @@ final class LGWebOSController: TVController {
                 guard let connectedDevice = currentDevice else {
                     throw TVControllerError.notConnected
                 }
+
+                try await ensureFreshSessionForIdleCommand(using: connectedDevice)
 
                 if let requiredCapability = capability(for: command),
                    !connectedDevice.capabilities.contains(requiredCapability),
@@ -1220,6 +1226,7 @@ final class LGWebOSController: TVController {
             reconnectAttempts: reconnectAttemptsTotal,
             commandRetryCount: commandRetryCount,
             pingFailureCount: pingFailureCount,
+            controlSendTimeoutCount: controlSendTimeoutCount,
             lastAutoRecoveryAt: lastAutoRecoveryAt,
             lastErrorCode: lastCommandError?.code,
             lastErrorMessage: lastCommandError?.message,
@@ -1464,6 +1471,14 @@ final class LGWebOSController: TVController {
             self?.onPointerTransportMetrics?(metrics)
         }
 
+        socketClient.onControlSendTimeout = { [weak self] in
+            guard let self else { return }
+            self.controlSendTimeoutCount += 1
+            self.markNextReconnectAsAutoRecovery = true
+            self.reconnectAttemptCount = 0
+            self.scheduleReconnectWithBackoff()
+        }
+
         socketClient.onDisconnected = { [weak self] reason in
             guard let self else { return }
             if self.suppressNextDisconnectFailure {
@@ -1574,6 +1589,22 @@ final class LGWebOSController: TVController {
         try await connect(to: device, asReconnection: true)
     }
 
+    private func ensureFreshSessionForIdleCommand(using device: TVDevice) async throws {
+        guard currentDevice != nil else { return }
+        let idleDuration = Date().timeIntervalSince(lastCommandDispatchAt)
+        guard idleDuration >= idleCommandPreflightThreshold else { return }
+
+        let pingHealthy = await socketClient.sendPing(timeout: idleCommandPreflightPingTimeout)
+        if pingHealthy {
+            silentKeepAliveFailureCount = 0
+            return
+        }
+
+        markNextReconnectAsAutoRecovery = true
+        reconnectAttemptCount = 0
+        try await recoverConnectionForCommandRetry(using: device)
+    }
+
     private func startSilentKeepAliveLoop() {
         silentKeepAliveTask?.cancel()
         silentKeepAliveTask = nil
@@ -1588,11 +1619,6 @@ final class LGWebOSController: TVController {
 
                 guard self.stateMachine.state.isConnected, self.currentDevice != nil else {
                     self.silentKeepAliveFailureCount = 0
-                    continue
-                }
-
-                // Skip keepalive right after active user input to avoid unnecessary traffic.
-                if Date().timeIntervalSince(self.lastCommandDispatchAt) < self.silentKeepAliveCommandGracePeriod {
                     continue
                 }
 
@@ -1660,14 +1686,13 @@ final class LGWebOSController: TVController {
         buttonTransportWarmupTask?.cancel()
         buttonTransportWarmupTask = Task { [weak self] in
             guard let self else { return }
+            // Prewarm pointer transport for cursor mode, but keep directional button
+            // commands on SSAP by default. SSAP acknowledgements provide better
+            // reliability/error detection than pointer fire-and-forget.
             do {
                 try await self.socketClient.prewarmPointerSocket()
-                guard !Task.isCancelled else { return }
-                guard self.currentDevice?.id == device.id else { return }
-                self.buttonTransportMode = .pointerSocket
             } catch {
-                guard self.currentDevice?.id == device.id else { return }
-                self.buttonTransportMode = .ssapSendButton
+                // Best-effort only; pointer move path will reconnect lazily if needed.
             }
         }
     }

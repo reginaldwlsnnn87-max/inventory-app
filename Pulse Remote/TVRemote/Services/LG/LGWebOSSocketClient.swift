@@ -102,6 +102,7 @@ final class LGWebOSSocketClient {
     var onPairingPrompt: (() -> Void)?
     var onDisconnected: ((String?) -> Void)?
     var onPointerMetrics: ((TVPointerTransportMetrics) -> Void)?
+    var onControlSendTimeout: (() -> Void)?
 
     private let session: URLSession
     private var socketTask: URLSessionWebSocketTask?
@@ -137,6 +138,7 @@ final class LGWebOSSocketClient {
     private let controlSendTimeout: TimeInterval = 1.8
     private let pointerSendTimeout: TimeInterval = 1.1
     private let pointerLogger = Logger(subsystem: "com.reggieboi.pulseremote", category: "Pointer")
+    private let socketLogger = Logger(subsystem: "com.reggieboi.pulseremote", category: "Socket")
     private let controlSendCoordinator = SocketTextSendCoordinator()
     private let pointerSendCoordinator = SocketTextSendCoordinator()
 
@@ -669,8 +671,9 @@ final class LGWebOSSocketClient {
             group.addTask {
                 try await coordinator.send(text, over: task)
             }
-            group.addTask {
+            group.addTask { [weak self] in
                 try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                await self?.handleSendTimeout(for: task)
                 throw LGWebOSSocketError.requestTimedOut
             }
 
@@ -678,6 +681,25 @@ final class LGWebOSSocketClient {
             _ = first
             group.cancelAll()
         }
+    }
+
+    private func handleSendTimeout(for task: URLSessionWebSocketTask) {
+        if pointerSocketTask === task {
+            pointerLogger.debug("Pointer socket send timeout. Recycling pointer socket.")
+            pointerSocketTask?.cancel(with: .goingAway, reason: nil)
+            pointerSocketTask = nil
+            pointerSocketPath = nil
+            pointerSocketOpenedUptime = 0
+            lastPointerSendUptime = 0
+            return
+        }
+
+        guard socketTask === task else { return }
+        socketLogger.debug("Control socket send timeout. Recycling control session.")
+        // A timed-out control send often indicates a stale socket that no longer drains.
+        // Reset the session so the next command path can reconnect instead of hanging.
+        onControlSendTimeout?()
+        disconnect(emitEvent: false)
     }
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
