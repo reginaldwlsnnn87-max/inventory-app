@@ -38,6 +38,7 @@ struct RemoteSurfaceView: View {
                 showGestureHint: showGestureHint,
                 smartPlaybackControlEnabled: smartPlaybackControlEnabled,
                 playbackLikelyActive: playbackLikelyActive,
+                interactionSurfaceKind: .navigation,
                 pointerInputMetrics: pointerInputMetrics,
                 pointerTransportMetrics: pointerTransportMetrics,
                 cursorProfile: cursorProfile,

@@ -95,15 +95,16 @@ struct RemoteControlView: View {
 
     private var contentHorizontalPadding: CGFloat {
         if isPadLayout { return 24 }
-        return isNarrowPhone ? 12 : 16
+        return isNarrowPhone ? RemoteSpacing.sm : RemoteSpacing.md
     }
 
     private var contentTopPadding: CGFloat {
-        isNarrowPhone ? 10 : 14
+        isNarrowPhone ? RemoteSpacing.xs : RemoteSpacing.sm
     }
 
     private var contentSectionSpacing: CGFloat {
-        isNarrowPhone ? 8 : 10
+        if isPadLayout { return 14 }
+        return isNarrowPhone ? 10 : 12
     }
 
     private var actionRingDiameter: CGFloat {
@@ -136,18 +137,23 @@ struct RemoteControlView: View {
         return isNarrowPhone ? 22 : 24
     }
 
+    private var shouldShowContextRail: Bool {
+        guard viewModel.supportsControls else { return false }
+        return !viewModel.dynamicAppControls.isEmpty
+    }
+
     /*
      Progressive Disclosure Remote (v1 redesign)
-     - Primary: minimal header, one hero control surface, compact essentials dock.
-     - Secondary: volume sheet, device details, and a compact "More" controls sheet.
+     - Primary: slim device rail, one hero control surface, compact essentials dock.
+     - Secondary: volume sheet, device details, and one controls drawer.
      - Advanced: existing deep tools remain in the advanced sheet for power users.
 
      Old -> New mapping
      - Header diagnostics / RTT / IP -> Device Details sheet (tap header) + long-press diagnostics.
-     - Smart Mode + App Profile card -> More Controls sheet.
+     - Smart Mode + App Profile card -> Controls sheet.
      - Large Essentials grid -> compact Essentials Dock + Audio sheet.
-     - Scene / AI / Command heavy panels -> More Controls sheet + existing Advanced sheet.
-     - Quick Launch / Input switchers -> kept as dedicated sheets, opened from More.
+     - Scene / AI / Command heavy panels -> Controls sheet + existing Advanced sheet.
+     - Quick Launch / Input switchers -> kept as dedicated sheets, opened from Controls.
      */
     var body: some View {
         ZStack {
@@ -265,17 +271,19 @@ struct RemoteControlView: View {
     private var progressiveHome: some View {
         VStack(spacing: contentSectionSpacing) {
             RemoteHeaderView(
-                deviceName: viewModel.activeDeviceName,
+                deviceName: viewModel.activeDeviceDisplayName,
                 statusText: viewModel.statusText,
                 statusColor: viewModel.connectionState.statusColor,
+                activitySummary: headerActivitySummary,
                 appAccessory: headerAppAccessory,
-                isEnhanceStyle: viewModel.isSimpleModeActive,
+                isCompactLayout: isNarrowPhone,
+                isRegularLayout: isPadLayout,
                 onDetailsTap: {
                     Haptics.tap()
                     showsDiagnosticsOnDeviceDetails = false
                     isDeviceDetailsPresented = true
                 },
-                onMoreTap: {
+                onControlsTap: {
                     Haptics.tap()
                     isMoreControlsPresented = true
                 },
@@ -285,19 +293,6 @@ struct RemoteControlView: View {
                     isDeviceDetailsPresented = true
                 }
             )
-
-            if viewModel.supportsControls {
-                LivePreviewBannerView(preview: viewModel.livePreviewState)
-            }
-
-            if viewModel.supportsControls, !viewModel.continueWatchingItems.isEmpty {
-                ContinueWatchingDashboardView(
-                    items: viewModel.continueWatchingItems,
-                    onResume: { item in
-                        viewModel.resumeContinueWatching(item)
-                    }
-                )
-            }
 
             if !viewModel.supportsControls {
                 connectionRecoveryCard
@@ -309,6 +304,7 @@ struct RemoteControlView: View {
                 showGestureHint: showGestureHint,
                 smartPlaybackControlEnabled: viewModel.smartPlaybackControlEnabled,
                 playbackLikelyActive: viewModel.pointerPlaybackLikelyActive,
+                interactionSurfaceKind: interactionSurfaceKind,
                 pointerInputMetrics: viewModel.pointerInputMetrics,
                 pointerTransportMetrics: viewModel.pointerTransportMetrics,
                 cursorProfile: viewModel.selectedTrackpadProfile,
@@ -343,8 +339,8 @@ struct RemoteControlView: View {
             .opacity(viewModel.supportsControls ? 1 : 0.46)
             .allowsHitTesting(viewModel.supportsControls)
 
-            if viewModel.supportsControls, !viewModel.dynamicAppControls.isEmpty {
-                dynamicAppControlsDeck
+            if shouldShowContextRail {
+                compactContextRail
             }
 
             EssentialsDockView(
@@ -372,7 +368,7 @@ struct RemoteControlView: View {
                     viewModel.pulseOptimisticControl("power")
                     isPowerConfirmationPresented = true
                 },
-                onMore: {
+                onControls: {
                     isMoreControlsPresented = true
                 },
                 onSwipeUp: {
@@ -470,12 +466,66 @@ struct RemoteControlView: View {
             }
         }
         .padding(14)
-        .background(cardBackground)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(RemoteTheme.surfaceMuted.opacity(0.80))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(RemoteTheme.strokeSoft, lineWidth: 1)
+                )
+        )
+    }
+
+    private var compactContextRail: some View {
+        RemoteContextRailView(
+            title: contextRailTitle,
+            badgeText: nil,
+            icon: contextRailIcon,
+            isCompactLayout: isNarrowPhone,
+            isRegularLayout: isPadLayout,
+            actions: contextRailActions
+        )
+    }
+
+    private var headerActivitySummary: String? {
+        if !viewModel.supportsControls {
+            return "Remote paused until the TV reconnects"
+        }
+
+        if let summary = viewModel.quickActionAvailabilitySummary,
+           shouldShowContextRail {
+            return summary
+        }
+
+        return nil
     }
 
     private var headerAppAccessory: AnyView? {
-        guard let app = currentNowPlayingShortcut else { return nil }
-        return AnyView(TVAppIconView(app: app, size: isNarrowPhone ? 24 : 26))
+        guard let appTitle = resolvedActiveAppTitle else { return nil }
+        return AnyView(
+            HStack(spacing: 8) {
+                if let shortcut = currentNowPlayingShortcut {
+                    TVAppIconView(app: shortcut, size: isNarrowPhone ? 18 : 20)
+                }
+
+                Text(appTitle)
+                    .font(.system(size: isNarrowPhone ? 10 : 11, weight: .bold, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+            .padding(.horizontal, isNarrowPhone ? 9 : 10)
+            .padding(.vertical, isNarrowPhone ? 6 : 7)
+            .frame(maxWidth: isNarrowPhone ? 118 : 152)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(RemoteTheme.surfaceRaised.opacity(0.58))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(RemoteTheme.strokeSoft.opacity(0.72), lineWidth: 1)
+                    )
+            )
+        )
     }
 
     private var volumePanelSheet: some View {
@@ -548,48 +598,63 @@ struct RemoteControlView: View {
         .presentationDetents([.fraction(0.30), .medium])
     }
 
-    private var dynamicAppControlsDeck: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Label(viewModel.appContextHeaderText, systemImage: "wand.and.stars")
-                    .font(.system(size: 13, weight: .bold, design: .rounded))
-                    .foregroundStyle(RemoteTheme.textPrimary)
-                Spacer(minLength: 0)
-                Text(viewModel.appContextSubtitleText)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(RemoteTheme.textSecondary)
-                    .lineLimit(1)
-            }
+    private var contextRailIcon: AnyView? {
+        guard let shortcut = currentNowPlayingShortcut else { return nil }
+        return AnyView(TVAppIconView(app: shortcut, size: isNarrowPhone ? 22 : 24))
+    }
 
-            ActionButtonRow(items: viewModel.dynamicAppControls.map { control in
-                ActionButtonRow.Item(
-                    id: control.id,
-                    title: control.title,
-                    systemImage: control.iconSystemName,
-                    isAccent: control.isAccent,
-                    isEnabled: viewModel.supportsControls && !viewModel.isRunningAppProfileMacro
-                ) {
-                    viewModel.runDynamicAppControl(control)
-                }
-            })
+    private var contextRailTitle: String {
+        if let appTitle = resolvedActiveAppTitle {
+            return "\(appTitle) Actions"
+        }
+        return "Quick Actions"
+    }
 
-            if viewModel.isRunningAppProfileMacro {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Running dynamic control…")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(RemoteTheme.textSecondary)
-                }
+    private var contextRailActions: [RemoteContextRailView.Action] {
+        viewModel.dynamicAppControls.prefix(3).map { control in
+            RemoteContextRailView.Action(
+                id: control.id,
+                title: control.title,
+                systemImage: control.iconSystemName,
+                tone: control.isAccent ? .primary : .utility,
+                isEnabled: control.isAvailable
+            ) {
+                viewModel.runDynamicAppControl(control)
             }
         }
-        .padding(12)
-        .background(cardBackground)
+    }
+
+    private var resolvedActiveAppTitle: String? {
+        if let shortcut = currentNowPlayingShortcut {
+            return shortcut.title
+        }
+
+        if let appName = viewModel.nowPlayingState?.appName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !appName.isEmpty {
+            return appName
+        }
+
+        return nil
+    }
+
+    private var interactionSurfaceKind: TrackpadScrollSurfaceKind {
+        if viewModel.pointerPlaybackLikelyActive {
+            return .playback
+        }
+
+        switch viewModel.appContextState.family {
+        case .youtubeTV, .liveTV:
+            return .guide
+        case .netflix, .youtube, .primeVideo, .disneyPlus, .hulu, .appleTV:
+            return .browsing
+        case .generic:
+            return .navigation
+        }
     }
 
     private func markGestureHintSeen() {
         if showGestureHint {
-            withAnimation(.easeOut(duration: 0.22)) {
+            withAnimation(RemoteMotion.quickTap) {
                 showGestureHint = false
             }
         }
@@ -601,7 +666,7 @@ struct RemoteControlView: View {
     private func runPrimaryPlayPause() {
         if let dynamicControl = viewModel.dynamicAppControls.first(where: {
             let token = "\($0.id) \($0.title)".lowercased()
-            return token.contains("play_pause") || token.contains("play/pause")
+            return (token.contains("play_pause") || token.contains("play/pause")) && $0.isAvailable
         }) {
             viewModel.runDynamicAppControl(dynamicControl)
             return
@@ -609,7 +674,7 @@ struct RemoteControlView: View {
 
         if let playPauseMacro = viewModel.appAwareControls.first(where: {
             let token = "\($0.id) \($0.title)".lowercased()
-            return token.contains("play_pause") || token.contains("play/pause")
+            return (token.contains("play_pause") || token.contains("play/pause")) && $0.isAvailable
         }) {
             viewModel.runAppProfileMacro(playPauseMacro)
             return
@@ -627,7 +692,7 @@ struct RemoteControlView: View {
                 disconnectedControlPlaceholder
             }
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.88), value: smartControlMode.rawValue)
+        .animation(RemoteMotion.cardTransition, value: smartControlMode.rawValue)
         .onAppear {
             applySmartModePreferredControlSurface(smartControlMode)
         }
@@ -674,11 +739,46 @@ struct RemoteControlView: View {
 
     @ViewBuilder
     private var controlSurface: some View {
-        if activeControlSurfaceUsesSwipePad {
-            swipePad
-        } else {
-            dPad
-        }
+        TrackpadControl(
+            usesSwipeMode: activeControlSurfaceUsesSwipePad,
+            isEnabled: viewModel.supportsDirectionalPad,
+            showGestureHint: showGestureHint,
+            smartPlaybackControlEnabled: viewModel.smartPlaybackControlEnabled,
+            playbackLikelyActive: viewModel.pointerPlaybackLikelyActive,
+            interactionSurfaceKind: interactionSurfaceKind,
+            pointerInputMetrics: viewModel.pointerInputMetrics,
+            pointerTransportMetrics: viewModel.pointerTransportMetrics,
+            cursorProfile: viewModel.selectedTrackpadProfile,
+            showsDeveloperOverlay: viewModel.developerModeEnabled,
+            onDirection: { command in
+                markGestureHintSeen()
+                viewModel.send(command)
+            },
+            onSelect: {
+                markGestureHintSeen()
+                if viewModel.usesSwipePad {
+                    viewModel.sendSelectFromPointerSurface()
+                } else {
+                    viewModel.send(.select)
+                }
+            },
+            onPointerDelta: { delta, timestamp in
+                markGestureHintSeen()
+                viewModel.sendPointerDelta(delta, inputTimestamp: timestamp)
+            },
+            onScrubCommand: { command in
+                markGestureHintSeen()
+                viewModel.sendPlaybackScrubCommand(command)
+            },
+            onInputPipelineMetrics: { metrics in
+                viewModel.updatePointerInputMetrics(metrics)
+            },
+            onOpenModes: {
+                isControlModesPresented = true
+            }
+        )
+        .opacity(viewModel.supportsDirectionalPad ? 1 : 0.45)
+        .allowsHitTesting(viewModel.supportsDirectionalPad)
     }
 
     private var background: some View {
@@ -759,7 +859,7 @@ struct RemoteControlView: View {
 
                 Button {
                     Haptics.tap()
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                    withAnimation(RemoteMotion.cardTransition) {
                         isStatusExpanded.toggle()
                     }
                 } label: {
@@ -913,7 +1013,7 @@ struct RemoteControlView: View {
             DragGesture(minimumDistance: 14)
                 .onEnded { value in
                     guard abs(value.translation.height) > abs(value.translation.width) else { return }
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    withAnimation(RemoteMotion.cardTransition) {
                         if value.translation.height > 0 {
                             isStatusExpanded = true
                         } else if value.translation.height < 0 {
@@ -924,7 +1024,7 @@ struct RemoteControlView: View {
         )
         .onAppear {
             guard !rttPulsePhase else { return }
-            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+            withAnimation(RemoteMotion.statusPulse.repeatForever(autoreverses: true)) {
                 rttPulsePhase = true
             }
         }
@@ -949,7 +1049,7 @@ struct RemoteControlView: View {
         // Streaming defaults to swipe for easier seek/navigation, but user can switch back.
         guard mode == .streaming else { return }
         guard !viewModel.usesSwipePad else { return }
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        withAnimation(RemoteMotion.modeTransition) {
             viewModel.usesSwipePad = true
         }
     }
@@ -1030,7 +1130,7 @@ struct RemoteControlView: View {
             .frame(width: isPadLayout ? 152 : (isNarrowPhone ? 120 : 136))
             .accessibilityLabel("Smart control surface")
 
-            Button("More") {
+            Button("Controls") {
                 Haptics.tap()
                 openAdvancedControls(.watching)
             }
@@ -1108,10 +1208,19 @@ struct RemoteControlView: View {
                         ) {
                             viewModel.runAppProfileMacro(control)
                         }
+                        .disabled(!control.isAvailable)
+                        .opacity(control.isAvailable ? 1 : 0.42)
                     }
                 }
                 .allowsHitTesting(viewModel.supportsControls && !viewModel.isRunningAppProfileMacro)
                 .opacity((viewModel.supportsControls && !viewModel.isRunningAppProfileMacro) ? 1 : 0.45)
+            }
+
+            if let summary = viewModel.quickActionAvailabilitySummary {
+                Text(summary)
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if viewModel.isRunningAppProfileMacro {
@@ -1307,7 +1416,7 @@ struct RemoteControlView: View {
 
                 Button(isQuickScenesExpanded ? "Hide" : "Show") {
                     Haptics.tap()
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    withAnimation(RemoteMotion.modeTransition) {
                         isQuickScenesExpanded.toggle()
                     }
                 }
@@ -1518,7 +1627,7 @@ struct RemoteControlView: View {
                     .frame(width: 3, height: rttBarHeight(for: index))
                     .scaleEffect(y: rttPulsePhase ? 1 : 0.74, anchor: .bottom)
                     .animation(
-                        .easeInOut(duration: 0.9).repeatForever(autoreverses: true).delay(Double(index) * 0.04),
+                        RemoteMotion.ambientPulse.repeatForever(autoreverses: true).delay(Double(index) * 0.04),
                         value: rttPulsePhase
                     )
             }
@@ -1670,7 +1779,7 @@ struct RemoteControlView: View {
                 Spacer()
                 Button {
                     Haptics.tap()
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(RemoteMotion.quickTap) {
                         isEssentialsExpanded.toggle()
                     }
                 } label: {
@@ -1857,7 +1966,7 @@ struct RemoteControlView: View {
                         VStack(spacing: 6) {
                             Image(systemName: "square.grid.2x2.fill")
                                 .font(.system(size: 16, weight: .bold))
-                            Text("More")
+                            Text("Apps")
                                 .font(.system(size: 10, weight: .bold, design: .rounded))
                         }
                         .frame(width: 84, height: 62)
@@ -2005,7 +2114,7 @@ struct RemoteControlView: View {
                 accented: true,
                 accessibilityLabel: "Remote controls"
             ) {
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                withAnimation(RemoteMotion.modeTransition) {
                     applySmartModePreferredControlSurface(smartControlMode)
                 }
             },
@@ -2095,7 +2204,7 @@ struct RemoteControlView: View {
                     scrollAdvancedSheet(to: section, using: proxy, animated: true)
                 }
             }
-            .navigationTitle("More")
+            .navigationTitle("Advanced")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {
@@ -2131,7 +2240,7 @@ struct RemoteControlView: View {
             proxy.scrollTo(section, anchor: .top)
         }
         if animated {
-            withAnimation(.easeInOut(duration: 0.24), action)
+            withAnimation(RemoteMotion.quickTap, action)
         } else {
             action()
         }
@@ -2148,7 +2257,7 @@ struct RemoteControlView: View {
 
                 Button(isPowerToolsExpanded ? "Hide" : "Show") {
                     Haptics.tap()
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    withAnimation(RemoteMotion.modeTransition) {
                         isPowerToolsExpanded.toggle()
                     }
                 }
@@ -3008,7 +3117,7 @@ struct RemoteControlView: View {
                         VStack(spacing: 8) {
                             Image(systemName: "square.grid.2x2.fill")
                                 .font(.system(size: 18, weight: .bold))
-                            Text("More")
+                            Text("Apps")
                                 .font(.system(size: 11, weight: .bold, design: .rounded))
                         }
                         .frame(width: 90, height: 72)
@@ -3989,7 +4098,7 @@ private struct RemotePressStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.965 : 1)
             .brightness(configuration.isPressed ? -0.05 : 0)
-            .animation(.spring(response: 0.22, dampingFraction: 0.80), value: configuration.isPressed)
+            .animation(RemoteMotion.pressed, value: configuration.isPressed)
     }
 }
 
@@ -3998,7 +4107,7 @@ private struct RemoteSecondaryButtonStyle: ButtonStyle {
         configuration.label
             .foregroundStyle(RemoteTheme.textPrimary)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: RemoteRadius.control, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [RemoteTheme.keyTop, RemoteTheme.keyBottom],
@@ -4007,22 +4116,22 @@ private struct RemoteSecondaryButtonStyle: ButtonStyle {
                         )
                     )
                     .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        RoundedRectangle(cornerRadius: RemoteRadius.control, style: .continuous)
                             .fill(RemoteTheme.key)
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: RemoteRadius.control, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: RemoteRadius.control, style: .continuous)
                     .strokeBorder(Color.black.opacity(0.20), lineWidth: 0.8)
             )
             .scaleEffect(configuration.isPressed ? 0.975 : 1)
             .brightness(configuration.isPressed ? -0.05 : 0)
             .shadow(color: Color.black.opacity(0.24), radius: 6, x: 0, y: 3)
-            .animation(.spring(response: 0.20, dampingFraction: 0.84), value: configuration.isPressed)
+            .animation(RemoteMotion.pressed, value: configuration.isPressed)
     }
 }
 
@@ -4031,7 +4140,7 @@ private struct RemoteAccentButtonStyle: ButtonStyle {
         configuration.label
             .foregroundStyle(RemoteTheme.textPrimary)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: RemoteRadius.control, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [RemoteTheme.accentTop, RemoteTheme.accentBottom],
@@ -4041,13 +4150,13 @@ private struct RemoteAccentButtonStyle: ButtonStyle {
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: RemoteRadius.control, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.25), lineWidth: 1)
             )
             .scaleEffect(configuration.isPressed ? 0.975 : 1)
             .brightness(configuration.isPressed ? -0.04 : 0)
             .shadow(color: RemoteTheme.accentGlow.opacity(0.40), radius: 10, x: 0, y: 4)
-            .animation(.spring(response: 0.20, dampingFraction: 0.84), value: configuration.isPressed)
+            .animation(RemoteMotion.pressed, value: configuration.isPressed)
     }
 }
 

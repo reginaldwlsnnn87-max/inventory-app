@@ -2,11 +2,14 @@ import SwiftUI
 import UIKit
 
 struct HeroGestureSurfaceView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     let usesSwipeMode: Bool
     let isEnabled: Bool
     let showGestureHint: Bool
     let smartPlaybackControlEnabled: Bool
     let playbackLikelyActive: Bool
+    let interactionSurfaceKind: TrackpadScrollSurfaceKind
     let pointerInputMetrics: TVPointerInputMetrics
     let pointerTransportMetrics: TVPointerTransportMetrics
     let onDirection: (TVCommand) -> Void
@@ -19,8 +22,14 @@ struct HeroGestureSurfaceView: View {
     let onOpenModes: () -> Void
     @State private var isTouchingSwipeSurface = false
     @State private var isScrubbingSwipeSurface = false
+    @State private var isTwoFingerScrolling = false
+    @State private var scrollAxis: TrackpadScrollEngine.Axis?
     @State private var tapPulse = false
     @State private var cursorDebugSnapshot = TrackpadCursorEngine.DebugSnapshot.empty
+
+    private var heroHeight: CGFloat {
+        horizontalSizeClass == .regular ? 324 : RemoteSizing.heroSurfaceHeight
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -33,26 +42,26 @@ struct HeroGestureSurfaceView: View {
             }
 
             if showGestureHint && usesSwipeMode && !isScrubbingSwipeSurface {
-                Text("Swipe to navigate  •  Tap to select")
+                Text(gestureHintText)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundStyle(RemoteTheme.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, RemoteSpacing.sm)
+                    .padding(.vertical, RemoteSpacing.xs)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(Color.black.opacity(0.52))
+                            .fill(RemoteTheme.surfaceMuted.opacity(0.96))
                             .overlay(
                                 Capsule(style: .continuous)
-                                    .strokeBorder(RemoteTheme.stroke, lineWidth: 1)
+                                    .strokeBorder(RemoteTheme.strokeSoft, lineWidth: 1)
                             )
                     )
-                    .padding(.top, 10)
+                    .padding(.top, RemoteSpacing.xs)
                     .transition(.opacity)
                     .allowsHitTesting(false)
             }
 
             if !isEnabled {
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous)
                     .fill(Color.black.opacity(0.44))
                     .overlay {
                         Label("Reconnect to control", systemImage: "lock.fill")
@@ -61,20 +70,90 @@ struct HeroGestureSurfaceView: View {
                     }
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(usesSwipeMode ? "Swipe surface" : "Action ring")
         .accessibilityHint(
             usesSwipeMode
-                ? "Swipe to move cursor, tap to select, and press and hold to scrub playback."
+                ? "One finger moves the cursor, two fingers scroll, and press and hold scrubs playback."
                 : "Long press to switch control modes."
         )
     }
 
+    private var gestureHintText: String {
+        switch interactionSurfaceKind {
+        case .guide:
+            return "Move cursor  •  Tap to select  •  Two fingers move through guides"
+        case .playback:
+            return "Move cursor  •  Tap to select  •  Two fingers scrub lists carefully"
+        case .browsing:
+            return "Move cursor  •  Tap to select  •  Two fingers browse faster"
+        case .navigation:
+            return "Move cursor  •  Tap to select  •  Two fingers scroll"
+        }
+    }
+
+    private var scrollBadgeText: String {
+        if let scrollAxis {
+            return "\(scrollAxis.label) Scroll"
+        }
+        return "Scroll"
+    }
+
+    private var scrollBadgeSymbol: String {
+        switch scrollAxis {
+        case .horizontal:
+            return "arrow.left.and.right"
+        case .vertical:
+            return "arrow.up.and.down"
+        case nil:
+            return "arrow.up.and.down.and.arrow.left.and.right"
+        }
+    }
+
     private var swipeSurface: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(RemoteTheme.cardStrong.opacity(0.93))
+            HeroControlFieldBackdrop(isInteractive: isTouchingSwipeSurface, emphasizesCenter: true)
+
+            RoundedRectangle(cornerRadius: RemoteRadius.panel - 2, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.10),
+                            Color.white.opacity(0.02),
+                            Color.black.opacity(0.12)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+                .padding(1)
+
+            Ellipse()
+                .strokeBorder(Color.white.opacity(isTouchingSwipeSurface ? 0.12 : 0.06), lineWidth: 1)
+                .frame(width: 204, height: 120)
+                .blur(radius: isTouchingSwipeSurface ? 0 : 0.4)
+                .animation(RemoteMotion.denseControl, value: isTouchingSwipeSurface)
+
+            Ellipse()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            RemoteTheme.accentGlow.opacity(isTouchingSwipeSurface ? 0.16 : 0.06),
+                            RemoteTheme.heroFieldCore.opacity(isTouchingSwipeSurface ? 0.8 : 0.35),
+                            .clear
+                        ],
+                        center: .center,
+                        startRadius: 8,
+                        endRadius: 170
+                    )
+                )
+                .frame(width: 248, height: 164)
+                .blur(radius: isTouchingSwipeSurface ? 4 : 12)
+                .animation(RemoteMotion.denseControl, value: isTouchingSwipeSurface)
+
+            PrecisionGuideMarks(isActive: isTouchingSwipeSurface)
 
             HeroSwipePadSurface(
                 onPointerDelta: { delta, timestamp in
@@ -84,7 +163,7 @@ struct HeroGestureSurfaceView: View {
                 onSelect: {
                     guard isEnabled else { return }
                     Haptics.tap()
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    withAnimation(RemoteMotion.quickTap) {
                         tapPulse = true
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
@@ -98,7 +177,7 @@ struct HeroGestureSurfaceView: View {
                 },
                 onTouchStateChanged: { isTouching in
                     guard isEnabled else { return }
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    withAnimation(RemoteMotion.quickTap) {
                         isTouchingSwipeSurface = isTouching
                     }
                 },
@@ -107,8 +186,14 @@ struct HeroGestureSurfaceView: View {
                     if isScrubbing {
                         Haptics.repeatStarted()
                     }
-                    withAnimation(.easeOut(duration: 0.14)) {
+                    withAnimation(RemoteMotion.quickTap) {
                         isScrubbingSwipeSurface = isScrubbing
+                    }
+                },
+                onScrollStateChanged: { isScrolling in
+                    guard isEnabled else { return }
+                    withAnimation(RemoteMotion.quickTap) {
+                        isTwoFingerScrolling = isScrolling
                     }
                 },
                 onScrubCommand: { command in
@@ -117,54 +202,71 @@ struct HeroGestureSurfaceView: View {
                 },
                 smartPlaybackControlEnabled: smartPlaybackControlEnabled,
                 playbackLikelyActive: playbackLikelyActive,
+                interactionSurfaceKind: interactionSurfaceKind,
                 cursorProfile: cursorProfile,
                 onInputPipelineMetrics: onInputPipelineMetrics,
                 onCursorDebugSnapshot: { snapshot in
                     cursorDebugSnapshot = snapshot
+                },
+                onScrollAxisChanged: { axis in
+                    guard isEnabled else { return }
+                    withAnimation(RemoteMotion.quickTap) {
+                        scrollAxis = axis
+                    }
                 },
                 onTwoFingerScroll: { command in
                     guard isEnabled else { return }
                     onDirection(command)
                 }
             )
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous))
 
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(Color.white.opacity(isTouchingSwipeSurface ? 0.055 : 0))
+            RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous)
+                .fill(Color.white.opacity(isTouchingSwipeSurface ? 0.04 : 0))
                 .allowsHitTesting(false)
 
             if tapPulse {
-                Circle()
-                    .fill(Color.white.opacity(0.11))
-                    .frame(width: 104, height: 104)
-                    .blur(radius: 1.5)
+                Ellipse()
+                    .fill(RemoteTheme.accentGlow.opacity(0.22))
+                    .frame(width: 128, height: 88)
+                    .blur(radius: 10)
                     .transition(.opacity.combined(with: .scale))
                     .allowsHitTesting(false)
             }
 
-            Circle()
-                .strokeBorder(Color.white.opacity(0.17), lineWidth: 1)
-                .frame(width: 56, height: 56)
-                .overlay(
-                    Circle()
-                        .fill(Color.white.opacity(0.06))
-                        .frame(width: 38, height: 38)
-                )
+            TouchFieldFocusCore(isInteractive: isTouchingSwipeSurface)
                 .allowsHitTesting(false)
 
             if isScrubbingSwipeSurface {
                 VStack {
                     Spacer()
-                    Text("Scrub Mode")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                    Label("Scrub Mode", systemImage: "goforward")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundStyle(RemoteTheme.textPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, RemoteSpacing.xs)
+                        .padding(.vertical, RemoteSpacing.xs)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(Color.black.opacity(0.45))
+                                .fill(RemoteTheme.surfaceMuted.opacity(0.95))
                         )
-                        .padding(.bottom, 12)
+                        .padding(.bottom, RemoteSpacing.sm)
+                        .allowsHitTesting(false)
+                }
+            }
+
+            if isTwoFingerScrolling && !isScrubbingSwipeSurface {
+                VStack {
+                    Spacer()
+                    Label(scrollBadgeText, systemImage: scrollBadgeSymbol)
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundStyle(RemoteTheme.textPrimary)
+                        .padding(.horizontal, RemoteSpacing.xs)
+                        .padding(.vertical, RemoteSpacing.xs)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(RemoteTheme.surfaceMuted.opacity(0.95))
+                        )
+                        .padding(.bottom, RemoteSpacing.sm)
                         .allowsHitTesting(false)
                 }
             }
@@ -177,18 +279,19 @@ struct HeroGestureSurfaceView: View {
                         Spacer()
                         debugHUD
                     }
-                    .padding(12)
+                    .padding(RemoteSpacing.sm)
                 }
                 .allowsHitTesting(false)
             }
             #endif
         }
-        .frame(height: 272)
+        .frame(height: heroHeight)
+        .clipShape(RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(RemoteTheme.stroke, lineWidth: 1)
+            RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous)
+                .strokeBorder(RemoteTheme.strokeSoft, lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.22), radius: 12, x: 0, y: 7)
+        .shadow(color: Color.black.opacity(0.18), radius: 10, x: 0, y: 5)
     }
 
     #if DEBUG
@@ -219,36 +322,81 @@ struct HeroGestureSurfaceView: View {
 
     private var actionRing: some View {
         GeometryReader { proxy in
-            let side = min(proxy.size.width - 28, proxy.size.height - 28)
-            let ringSize = max(210, side)
-            let offset = ringSize * 0.33
-            let directionSize = ringSize * 0.28
-            let centerSize = ringSize * 0.34
+            let side = min(proxy.size.width - 34, proxy.size.height - 34)
+            let ringSize = max(216, side)
+            let offset = ringSize * 0.285
+            let directionWidth = ringSize * 0.31
+            let directionHeight = ringSize * 0.20
+            let centerSize = ringSize * 0.33
 
             ZStack {
+                HeroControlFieldBackdrop(isInteractive: false, emphasizesCenter: false)
+                    .padding(.horizontal, RemoteSpacing.xs)
+                    .padding(.vertical, RemoteSpacing.sm)
+
                 Circle()
-                    .fill(Color.white.opacity(0.05))
-                    .frame(width: ringSize, height: ringSize)
-                Circle()
-                    .strokeBorder(Color.white.opacity(0.17), lineWidth: 1)
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color.white.opacity(0.08),
+                                RemoteTheme.heroFieldCore.opacity(0.28),
+                                .clear
+                            ],
+                            center: .center,
+                            startRadius: 18,
+                            endRadius: ringSize * 0.56
+                        )
+                    )
                     .frame(width: ringSize, height: ringSize)
 
-                directionButton(symbol: "chevron.up", size: directionSize) {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                RemoteTheme.surfaceRaised.opacity(0.92),
+                                RemoteTheme.surfaceMuted.opacity(0.68)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: ringSize, height: ringSize)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    )
+                    .overlay(
+                        Circle()
+                            .inset(by: ringSize * 0.16)
+                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                    )
+                    .shadow(color: Color.black.opacity(0.24), radius: 18, x: 0, y: 12)
+
+                Group {
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.04))
+                        .frame(width: ringSize * 0.12, height: ringSize * 0.56)
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.04))
+                        .frame(width: ringSize * 0.56, height: ringSize * 0.12)
+                }
+
+                directionButton(symbol: "chevron.up", width: directionWidth, height: directionHeight, direction: .up) {
                     onDirection(.up)
                 }
                 .offset(y: -offset)
 
-                directionButton(symbol: "chevron.left", size: directionSize) {
+                directionButton(symbol: "chevron.left", width: directionWidth, height: directionHeight, direction: .left) {
                     onDirection(.left)
                 }
                 .offset(x: -offset)
 
-                directionButton(symbol: "chevron.right", size: directionSize) {
+                directionButton(symbol: "chevron.right", width: directionWidth, height: directionHeight, direction: .right) {
                     onDirection(.right)
                 }
                 .offset(x: offset)
 
-                directionButton(symbol: "chevron.down", size: directionSize) {
+                directionButton(symbol: "chevron.down", width: directionWidth, height: directionHeight, direction: .down) {
                     onDirection(.down)
                 }
                 .offset(y: offset)
@@ -268,16 +416,11 @@ struct HeroGestureSurfaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(height: 330)
-        .padding(.horizontal, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(RemoteTheme.cardStrong.opacity(0.93))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .strokeBorder(RemoteTheme.stroke, lineWidth: 1)
-                )
-                .shadow(color: Color.black.opacity(0.22), radius: 12, x: 0, y: 7)
+        .frame(height: heroHeight)
+        .clipShape(RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous)
+                .strokeBorder(RemoteTheme.strokeSoft, lineWidth: 1)
         )
         .onLongPressGesture(minimumDuration: 0.45) {
             guard isEnabled else { return }
@@ -286,35 +429,63 @@ struct HeroGestureSurfaceView: View {
         }
     }
 
-    private func directionButton(symbol: String, size: CGFloat, action: @escaping () -> Void) -> some View {
+    private func directionButton(
+        symbol: String,
+        width: CGFloat,
+        height: CGFloat,
+        direction: CompassDirection,
+        action: @escaping () -> Void
+    ) -> some View {
         RepeatingCommandButton(action: {
             guard isEnabled else { return }
-            Haptics.tap()
             action()
         }) {
             Image(systemName: symbol)
-                .font(.system(size: size * 0.30, weight: .bold))
+                .font(.system(size: min(width, height) * 0.42, weight: .bold))
                 .foregroundStyle(Color.white)
-                .frame(width: size, height: size)
+                .frame(width: width, height: height)
         }
-        .buttonStyle(HeroDirectionButtonStyle())
+        .buttonStyle(HeroDirectionButtonStyle(direction: direction))
     }
 }
 
 private struct HeroDirectionButtonStyle: ButtonStyle {
+    let direction: CompassDirection
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(
-                Circle()
-                    .fill(RemoteTheme.key.opacity(0.90))
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                RemoteTheme.keySoft.opacity(configuration.isPressed ? 0.98 : 0.92),
+                                RemoteTheme.key.opacity(configuration.isPressed ? 0.92 : 0.84)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
                     .overlay(
-                        Circle()
-                            .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .strokeBorder(Color.white.opacity(configuration.isPressed ? 0.18 : 0.24), lineWidth: 1)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: directionHighlightColors(for: direction),
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .padding(1.2)
                     )
             )
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .brightness(configuration.isPressed ? -0.05 : 0)
-            .animation(.spring(response: 0.2, dampingFraction: 0.84), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.965 : 1)
+            .brightness(configuration.isPressed ? -0.04 : 0)
+            .shadow(color: Color.black.opacity(configuration.isPressed ? 0.14 : 0.20), radius: configuration.isPressed ? 4 : 8, x: 0, y: configuration.isPressed ? 2 : 5)
+            .animation(RemoteMotion.denseControl, value: configuration.isPressed)
     }
 }
 
@@ -325,7 +496,7 @@ private struct HeroCenterButtonStyle: ButtonStyle {
                 Circle()
                     .fill(
                         LinearGradient(
-                            colors: [RemoteTheme.accentTop.opacity(0.55), RemoteTheme.accentBottom.opacity(0.55)],
+                            colors: [RemoteTheme.accentTop.opacity(0.68), RemoteTheme.accentBottom.opacity(0.62)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
@@ -335,9 +506,142 @@ private struct HeroCenterButtonStyle: ButtonStyle {
                             .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
                     )
             )
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .shadow(color: RemoteTheme.accentGlow.opacity(configuration.isPressed ? 0.18 : 0.28), radius: configuration.isPressed ? 10 : 18, x: 0, y: configuration.isPressed ? 4 : 10)
+            .scaleEffect(configuration.isPressed ? 0.958 : 1)
             .brightness(configuration.isPressed ? -0.05 : 0)
-            .animation(.spring(response: 0.22, dampingFraction: 0.82), value: configuration.isPressed)
+            .animation(RemoteMotion.denseControl, value: configuration.isPressed)
+    }
+}
+
+private enum CompassDirection {
+    case up
+    case down
+    case left
+    case right
+}
+
+private func directionHighlightColors(for direction: CompassDirection) -> [Color] {
+    switch direction {
+    case .up:
+        return [Color.white.opacity(0.11), .clear, Color.black.opacity(0.08)]
+    case .down:
+        return [Color.white.opacity(0.04), .clear, Color.black.opacity(0.12)]
+    case .left, .right:
+        return [Color.white.opacity(0.08), .clear, Color.black.opacity(0.10)]
+    }
+}
+
+private struct HeroControlFieldBackdrop: View {
+    let isInteractive: Bool
+    let emphasizesCenter: Bool
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous)
+            .fill(
+                LinearGradient(
+                    colors: [
+                        RemoteTheme.heroFieldTop.opacity(isInteractive ? 0.96 : 0.88),
+                        RemoteTheme.heroFieldBottom.opacity(0.98)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .overlay(alignment: .top) {
+                RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.08),
+                                .clear
+                            ],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+                    .mask(
+                        RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous)
+                    )
+            }
+            .overlay {
+                if emphasizesCenter {
+                    Ellipse()
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    Color.white.opacity(isInteractive ? 0.05 : 0.03),
+                                    .clear
+                                ],
+                                center: .center,
+                                startRadius: 8,
+                                endRadius: 180
+                            )
+                        )
+                        .padding(.horizontal, 40)
+                        .padding(.vertical, 28)
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: RemoteRadius.panel, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                RemoteTheme.glassTop.opacity(0.75),
+                                Color.white.opacity(0.03),
+                                RemoteTheme.glassBottom.opacity(0.9)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+            )
+    }
+}
+
+private struct PrecisionGuideMarks: View {
+    let isActive: Bool
+
+    var body: some View {
+        ZStack {
+            ForEach([-1, 1], id: \.self) { sign in
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(isActive ? 0.10 : 0.05))
+                    .frame(width: 1.5, height: 44)
+                    .offset(x: CGFloat(sign) * 78)
+
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(isActive ? 0.10 : 0.05))
+                    .frame(width: 44, height: 1.5)
+                    .offset(y: CGFloat(sign) * 52)
+            }
+
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(isActive ? 0.08 : 0.04), lineWidth: 1)
+                .frame(width: 172, height: 96)
+        }
+        .blur(radius: isActive ? 0.2 : 0.6)
+        .animation(RemoteMotion.quickTap, value: isActive)
+    }
+}
+
+private struct TouchFieldFocusCore: View {
+    let isInteractive: Bool
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .strokeBorder(Color.white.opacity(isInteractive ? 0.18 : 0.10), lineWidth: 1)
+                .frame(width: isInteractive ? 66 : 58, height: isInteractive ? 66 : 58)
+            Circle()
+                .fill(Color.white.opacity(isInteractive ? 0.08 : 0.04))
+                .frame(width: isInteractive ? 40 : 34, height: isInteractive ? 40 : 34)
+            Circle()
+                .fill(RemoteTheme.accentGlow.opacity(isInteractive ? 0.22 : 0.10))
+                .frame(width: isInteractive ? 12 : 8, height: isInteractive ? 12 : 8)
+                .blur(radius: isInteractive ? 2 : 0.8)
+        }
+        .animation(RemoteMotion.denseControl, value: isInteractive)
     }
 }
 
@@ -347,12 +651,15 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
     let onTouchDown: () -> Void
     let onTouchStateChanged: (Bool) -> Void
     let onScrubStateChanged: (Bool) -> Void
+    let onScrollStateChanged: (Bool) -> Void
     let onScrubCommand: (TVCommand) -> Void
     let smartPlaybackControlEnabled: Bool
     let playbackLikelyActive: Bool
+    let interactionSurfaceKind: TrackpadScrollSurfaceKind
     let cursorProfile: TrackpadCursorProfile
     let onInputPipelineMetrics: (TVPointerInputMetrics) -> Void
     let onCursorDebugSnapshot: (TrackpadCursorEngine.DebugSnapshot) -> Void
+    let onScrollAxisChanged: (TrackpadScrollEngine.Axis?) -> Void
     let onTwoFingerScroll: (TVCommand) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -363,7 +670,8 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
         let view = UIView(frame: .zero)
         view.backgroundColor = .clear
 
-        let scrubLongPressDuration = CursorInputThresholds().scrubLongPressMs / 1_000.0
+        let cursorThresholds = CursorInputThresholds()
+        let scrubLongPressDuration = cursorThresholds.scrubLongPressMs / 1_000.0
 
         let oneFingerPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleOneFingerPan(_:)))
         oneFingerPan.minimumNumberOfTouches = 1
@@ -381,7 +689,7 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
 
         let scrubLongPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleScrubLongPress(_:)))
         scrubLongPress.minimumPressDuration = scrubLongPressDuration
-        scrubLongPress.allowableMovement = .greatestFiniteMagnitude
+        scrubLongPress.allowableMovement = cursorThresholds.scrubActivationMovementAllowance
         scrubLongPress.numberOfTouchesRequired = 1
         scrubLongPress.delegate = context.coordinator
 
@@ -408,6 +716,7 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
         context.coordinator.updateProfile(cursorProfile)
         context.coordinator.updateSmartPlaybackControlEnabled(smartPlaybackControlEnabled)
         context.coordinator.updatePlaybackLikelyActive(playbackLikelyActive)
+        context.coordinator.updateInteractionSurfaceKind(interactionSurfaceKind)
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -416,28 +725,34 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
         private let cursorEngine: TrackpadCursorEngine
         private let inputPipeline: TrackpadInputPipeline
         private var inputEngine: CursorInputEngine
+        private var scrollEngine = TrackpadScrollEngine()
         private var activeProfile: TrackpadCursorProfile
+        private var activeSurfaceKind: TrackpadScrollSurfaceKind
         private var smartPlaybackEnabled: Bool
-        private var scrollAccumulator: CGFloat = 0
         private var isTouchActive = false
         private var isOneFingerPanning = false
         private var lastTouchLocation: CGPoint?
+        private var scheduledScrollMomentum: [DispatchWorkItem] = []
+        private var isTwoFingerScrolling = false
 
         init(parent: HeroSwipePadSurface) {
             self.parent = parent
             activeProfile = parent.cursorProfile
+            activeSurfaceKind = parent.interactionSurfaceKind
             smartPlaybackEnabled = parent.smartPlaybackControlEnabled
             cursorEngine = TrackpadCursorEngine(tuning: parent.cursorProfile.tuning)
             inputPipeline = TrackpadInputPipeline()
             inputEngine = CursorInputEngine()
             inputEngine.smartPlaybackControlEnabled = parent.smartPlaybackControlEnabled
             inputEngine.playbackLikelyActive = parent.playbackLikelyActive
+            scrollEngine.updateConfiguration(parent.interactionSurfaceKind.scrollConfiguration)
             super.init()
             refreshPipelineOutputs()
             inputPipeline.setSmartPlaybackEnabled(parent.smartPlaybackControlEnabled)
         }
 
         deinit {
+            cancelScrollMomentum()
             inputPipeline.invalidate()
         }
 
@@ -447,11 +762,20 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
             cursorEngine.updateTuning(profile.tuning)
         }
 
+        func updateInteractionSurfaceKind(_ kind: TrackpadScrollSurfaceKind) {
+            guard kind != activeSurfaceKind else { return }
+            activeSurfaceKind = kind
+            scrollEngine.updateConfiguration(kind.scrollConfiguration)
+            parent.onScrollAxisChanged(nil)
+        }
+
         func updateSmartPlaybackControlEnabled(_ enabled: Bool) {
             smartPlaybackEnabled = enabled
             inputEngine.smartPlaybackControlEnabled = enabled
             inputPipeline.setSmartPlaybackEnabled(enabled)
             if !enabled {
+                cancelScrollMomentum()
+                setTwoFingerScrolling(false)
                 let outputs = inputEngine.endScrub()
                 dispatch(outputs: outputs, timestamp: ProcessInfo.processInfo.systemUptime)
             }
@@ -482,7 +806,12 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            gestureRecognizer is UILongPressGestureRecognizer || otherGestureRecognizer is UILongPressGestureRecognizer
+            isTouchStateRecognizer(gestureRecognizer) || isTouchStateRecognizer(otherGestureRecognizer)
+        }
+
+        private func isTouchStateRecognizer(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let recognizer = gestureRecognizer as? UILongPressGestureRecognizer else { return false }
+            return recognizer.minimumPressDuration == 0
         }
 
         @objc func handleTouchState(_ recognizer: UILongPressGestureRecognizer) {
@@ -531,6 +860,8 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
         @objc func handleOneFingerPan(_ recognizer: UIPanGestureRecognizer) {
             switch recognizer.state {
             case .began:
+                cancelScrollMomentum()
+                setTwoFingerScrolling(false)
                 isOneFingerPanning = true
                 if !isTouchActive {
                     isTouchActive = true
@@ -564,10 +895,13 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
 
         @objc func handleScrubLongPress(_ recognizer: UILongPressGestureRecognizer) {
             guard smartPlaybackEnabled else { return }
+            guard !isOneFingerPanning else { return }
 
             let now = ProcessInfo.processInfo.systemUptime
             switch recognizer.state {
             case .began:
+                cancelScrollMomentum()
+                setTwoFingerScrolling(false)
                 dispatch(outputs: inputEngine.beginScrub(at: now), timestamp: now)
             case .ended, .cancelled, .failed:
                 dispatch(outputs: inputEngine.endScrub(), timestamp: now)
@@ -579,24 +913,68 @@ private struct HeroSwipePadSurface: UIViewRepresentable {
         @objc func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
             switch recognizer.state {
             case .began:
-                scrollAccumulator = 0
+                cancelScrollMomentum()
+                scrollEngine.beginGesture()
+                parent.onScrollAxisChanged(nil)
+                setTwoFingerScrolling(true)
             case .changed:
                 if inputEngine.state == .scrubbing {
                     return
                 }
                 let delta = recognizer.translation(in: recognizer.view)
+                let velocity = recognizer.velocity(in: recognizer.view)
                 recognizer.setTranslation(.zero, in: recognizer.view)
-                scrollAccumulator += delta.y
-                while abs(scrollAccumulator) >= 20 {
-                    let command: TVCommand = scrollAccumulator > 0 ? .down : .up
-                    parent.onTwoFingerScroll(command)
-                    scrollAccumulator += scrollAccumulator > 0 ? -20 : 20
+                let result = scrollEngine.update(delta: delta, velocity: velocity)
+                if let axis = result.axisJustLocked {
+                    Haptics.tap()
+                    parent.onScrollAxisChanged(axis)
                 }
+                dispatchScrollCommands(result.commands)
             case .ended, .cancelled, .failed:
-                scrollAccumulator = 0
+                let velocity = recognizer.velocity(in: recognizer.view)
+                let result = scrollEngine.endGesture(velocity: velocity)
+                dispatchScrollCommands(result.immediateCommands)
+                scheduleScrollMomentum(result.momentumCommands)
+                parent.onScrollAxisChanged(nil)
+                setTwoFingerScrolling(false)
             default:
                 break
             }
+        }
+
+        private func dispatchScrollCommands(_ commands: [TVCommand]) {
+            guard !commands.isEmpty else { return }
+            for command in commands {
+                parent.onTwoFingerScroll(command)
+            }
+        }
+
+        private func scheduleScrollMomentum(_ commands: [TrackpadScrollEngine.ScheduledCommand]) {
+            guard !commands.isEmpty else { return }
+
+            for scheduled in commands {
+                var workItem: DispatchWorkItem?
+                workItem = DispatchWorkItem { [weak self] in
+                    self?.parent.onTwoFingerScroll(scheduled.command)
+                    if let workItem {
+                        self?.scheduledScrollMomentum.removeAll { $0 === workItem }
+                    }
+                }
+                guard let workItem else { continue }
+                scheduledScrollMomentum.append(workItem)
+                DispatchQueue.main.asyncAfter(deadline: .now() + (scheduled.delayMs / 1_000.0), execute: workItem)
+            }
+        }
+
+        private func cancelScrollMomentum() {
+            scheduledScrollMomentum.forEach { $0.cancel() }
+            scheduledScrollMomentum.removeAll(keepingCapacity: true)
+        }
+
+        private func setTwoFingerScrolling(_ isActive: Bool) {
+            guard isTwoFingerScrolling != isActive else { return }
+            isTwoFingerScrolling = isActive
+            parent.onScrollStateChanged(isActive)
         }
 
         private func dispatch(outputs: [CursorInputOutput], timestamp: TimeInterval) {

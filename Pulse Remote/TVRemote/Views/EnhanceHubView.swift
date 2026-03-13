@@ -13,6 +13,9 @@ struct EnhanceHubView: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 14) {
                 headerCard
+                if viewModel.supportsControls || !viewModel.continueWatchingItems.isEmpty {
+                    currentActivityCard
+                }
                 appAwareCard
                 scenesCard
                 talkToTVCard
@@ -23,7 +26,7 @@ struct EnhanceHubView: View {
             .padding(.bottom, 24)
         }
         .background(RemoteTheme.background.ignoresSafeArea())
-        .navigationTitle("Enhance")
+        .navigationTitle("Controls")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -91,9 +94,43 @@ struct EnhanceHubView: View {
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(macro.isAccent ? AnyButtonStyle(EnhancePrimaryButtonStyle()) : AnyButtonStyle(EnhanceSecondaryButtonStyle()))
-                        .disabled(!viewModel.supportsControls || viewModel.isRunningAppProfileMacro)
+                        .disabled(!viewModel.supportsControls || viewModel.isRunningAppProfileMacro || !macro.isAvailable)
+                        .opacity(macro.isAvailable ? 1 : 0.42)
                     }
                 }
+
+                if let summary = viewModel.quickActionAvailabilitySummary {
+                    Text(summary)
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(RemoteTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .enhanceCard()
+    }
+
+    private var currentActivityCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Activity")
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .foregroundStyle(RemoteTheme.textPrimary)
+
+            if viewModel.supportsControls {
+                LivePreviewBannerView(preview: viewModel.livePreviewState)
+            }
+
+            if !viewModel.continueWatchingItems.isEmpty {
+                ContinueWatchingDashboardView(
+                    items: viewModel.continueWatchingItems,
+                    onResume: { item in
+                        viewModel.resumeContinueWatching(item)
+                    }
+                )
+            } else if !viewModel.supportsControls {
+                Text("Connect to a TV to restore recent playback shortcuts.")
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundStyle(RemoteTheme.textSecondary)
             }
         }
         .enhanceCard()

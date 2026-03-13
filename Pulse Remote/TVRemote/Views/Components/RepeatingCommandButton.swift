@@ -56,7 +56,6 @@ struct RepeatingCommandButton<Label: View>: View {
             }
             while !Task.isCancelled {
                 await MainActor.run {
-                    Haptics.tap()
                     action()
                 }
                 try? await Task.sleep(nanoseconds: repeatDelayNanoseconds)

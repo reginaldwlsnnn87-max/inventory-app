@@ -61,7 +61,7 @@ extension TVDevice {
     }
 }
 
-enum TVCommand: Equatable {
+enum TVCommand: Equatable, Sendable {
     case up
     case down
     case left
@@ -331,7 +331,7 @@ struct TVConnectionTimingStatistics: Equatable, Sendable {
     }
 }
 
-enum TVNowPlayingSource: String, Codable, Equatable {
+enum TVNowPlayingSource: String, Codable, Equatable, Sendable {
     case app
     case media
     case liveTV
@@ -348,7 +348,7 @@ enum TVNowPlayingSource: String, Codable, Equatable {
     }
 }
 
-enum TVNowPlayingConfidence: String, Codable, Equatable {
+enum TVNowPlayingConfidence: String, Codable, Equatable, Sendable {
     case high
     case medium
     case low
@@ -376,7 +376,7 @@ enum TVNowPlayingConfidence: String, Codable, Equatable {
     }
 }
 
-struct TVNowPlayingState: Equatable {
+struct TVNowPlayingState: Equatable, Sendable {
     let appName: String
     let appID: String?
     let title: String?
@@ -499,6 +499,19 @@ struct TVDiagnosticsSnapshot: Equatable {
     let nowPlayingProbeSummary: String?
     let commandLatencyTelemetry: TVCommandLatencyTelemetry
     let connectionTimingTelemetry: TVConnectionTimingTelemetry
+    let wakeTelemetry: TVWakeDiagnosticsSnapshot
+}
+
+struct TVWakeDiagnosticsSnapshot: Equatable {
+    let capability: TVWakeCapabilityState?
+    let confidenceScore: Double?
+    let requiresSetup: Bool
+    let lastSuccessfulWakeAt: Date?
+    let lastWakeMethod: TVWakeMethod?
+    let lastReconnectLatencyMs: Int?
+    let consecutiveFailures: Int
+    let lastFailureCategory: TVWakeFailureCategory?
+    let lastDiagnosticsSummary: String?
 }
 
 struct TVCommandLatencyTelemetry: Equatable {
@@ -968,7 +981,18 @@ extension TVDiagnosticsSnapshot {
         supportedCapabilities: [],
         nowPlayingProbeSummary: nil,
         commandLatencyTelemetry: .empty,
-        connectionTimingTelemetry: .empty
+        connectionTimingTelemetry: .empty,
+        wakeTelemetry: TVWakeDiagnosticsSnapshot(
+            capability: nil,
+            confidenceScore: nil,
+            requiresSetup: false,
+            lastSuccessfulWakeAt: nil,
+            lastWakeMethod: nil,
+            lastReconnectLatencyMs: nil,
+            consecutiveFailures: 0,
+            lastFailureCategory: nil,
+            lastDiagnosticsSummary: nil
+        )
     )
 }
 

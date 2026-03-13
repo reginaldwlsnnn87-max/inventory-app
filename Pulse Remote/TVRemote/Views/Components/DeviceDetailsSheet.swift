@@ -27,7 +27,7 @@ struct DeviceDetailsSheet: View {
                 }
                 .padding(16)
             }
-            .background(RemoteTheme.backgroundMid.ignoresSafeArea())
+            .background(RemoteTheme.backgroundTop.ignoresSafeArea())
             .navigationTitle("Device Details")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -199,7 +199,8 @@ struct DeviceDetailsSheet: View {
             Haptics.tap()
             action()
         }
-        .buttonStyle(DetailsButtonStyle())
+        .font(.system(size: 11, weight: .semibold, design: .rounded))
+        .buttonStyle(RemoteButtonStyle(tone: .secondary, cornerRadius: 11))
     }
 
     private func destructiveButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -207,67 +208,20 @@ struct DeviceDetailsSheet: View {
             Haptics.tap()
             action()
         }
-        .buttonStyle(DetailsAccentButtonStyle())
-    }
-}
-
-private struct DetailsButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 11, weight: .bold, design: .rounded))
-            .foregroundStyle(RemoteTheme.textPrimary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(RemoteTheme.key.opacity(0.95))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-                    )
-            )
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
-            .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
-    }
-}
-
-private struct DetailsAccentButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 11, weight: .bold, design: .rounded))
-            .foregroundStyle(RemoteTheme.textPrimary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [RemoteTheme.accentTop.opacity(0.72), RemoteTheme.accentBottom.opacity(0.72)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.2), lineWidth: 1)
-                    )
-            )
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
-            .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
+        .font(.system(size: 11, weight: .semibold, design: .rounded))
+        .buttonStyle(RemoteButtonStyle(tone: .primary, cornerRadius: 11))
     }
 }
 
 private extension View {
     func detailsCard() -> some View {
-        padding(14)
+        padding(12)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(RemoteTheme.cardStrong.opacity(0.92))
+                    .fill(RemoteTheme.surfaceMuted.opacity(0.74))
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(RemoteTheme.stroke, lineWidth: 1)
+                            .strokeBorder(RemoteTheme.strokeSoft, lineWidth: 1)
                     )
             )
     }

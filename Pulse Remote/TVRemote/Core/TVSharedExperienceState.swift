@@ -1,6 +1,6 @@
 import Foundation
 
-enum DynamicAppFamily: String, CaseIterable, Codable, Hashable {
+enum DynamicAppFamily: String, CaseIterable, Codable, Hashable, Sendable {
     case netflix
     case youtube
     case primeVideo
@@ -35,42 +35,14 @@ enum DynamicAppFamily: String, CaseIterable, Codable, Hashable {
     }
 }
 
-struct DynamicAppControlAction: Identifiable, Equatable {
-    let id: String
-    let title: String
-    let iconSystemName: String
-    let isAccent: Bool
-    let steps: [AppMacroStep]
-
-    init(
-        id: String,
-        title: String,
-        iconSystemName: String,
-        isAccent: Bool = false,
-        steps: [AppMacroStep]
-    ) {
-        self.id = id
-        self.title = title
-        self.iconSystemName = iconSystemName
-        self.isAccent = isAccent
-        self.steps = steps
-    }
-
-    init(macro: AppMacro) {
-        id = macro.id
-        title = macro.title
-        iconSystemName = macro.iconSystemName
-        isAccent = macro.isAccent
-        steps = macro.steps
-    }
-}
+typealias DynamicAppControlAction = QuickActionDefinition
 
 struct TVAppContextState: Equatable {
     let appName: String
     let appID: String?
     let family: DynamicAppFamily
     let detectedProfileID: AppProfileID?
-    let controls: [DynamicAppControlAction]
+    let controls: [QuickActionDefinition]
     let updatedAt: Date
 
     static let empty = TVAppContextState(

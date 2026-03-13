@@ -166,6 +166,7 @@ final class TVRemoteAppViewModel: ObservableObject {
     @Published private(set) var optimisticCommandKeys: Set<String> = []
     @Published private(set) var pointerInputMetrics: TVPointerInputMetrics = .empty
     @Published private(set) var pointerTransportMetrics: TVPointerTransportMetrics = .empty
+    @Published private(set) var quickActionDiagnosticsSnapshot: QuickActionDiagnosticsSnapshot = .empty
 
     private let controller: TVController
     private let defaults: UserDefaults
@@ -203,8 +204,12 @@ final class TVRemoteAppViewModel: ObservableObject {
     private let developerModeEnabledKey = "tvremote.developer_mode.enabled.v1"
     private let volumeButtonInterceptor = VolumeButtonInterceptor()
     private let appProfileManager = AppProfileManager()
-    private let appMacroEngine = AppMacroEngine()
-    private let appContextManager = AppContextManager()
+    private lazy var quickActionResolver = AppQuickActionResolver(profileManager: appProfileManager)
+    private lazy var appContextManager = AppContextManager(
+        profileManager: appProfileManager,
+        quickActionResolver: quickActionResolver
+    )
+    private let quickActionExecutionEngine = QuickActionExecutionEngine()
     private let continueWatchingManager: ContinueWatchingManager
     private let scrubEngine = ScrubEngine()
     private let deviceStateManager = DeviceStateManager()
@@ -215,7 +220,6 @@ final class TVRemoteAppViewModel: ObservableObject {
     private var volumeSetTask: Task<Void, Never>?
     private var volumeRefreshTask: Task<Void, Never>?
     private var nowPlayingPollTask: Task<Void, Never>?
-    private var wakeReconnectTask: Task<Void, Never>?
     private var smartSceneRunTask: Task<Void, Never>?
     private var automationTimer: Timer?
     private var reliabilityWatchdogTask: Task<Void, Never>?
@@ -228,7 +232,7 @@ final class TVRemoteAppViewModel: ObservableObject {
     private var isAutoReconnectTrackingActive = false
     private var phoneButtonsToastTask: Task<Void, Never>?
     private var isAppActiveInForeground = false
-    private var activeAppMacroRunID: UUID?
+    private var activeQuickActionRunID: UUID?
     private var speechRecognizer = SFSpeechRecognizer(locale: Locale.current)
     private let audioEngine = AVAudioEngine()
     private var speechRecognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -330,6 +334,7 @@ final class TVRemoteAppViewModel: ObservableObject {
         updateVolumeButtonInterceptionState()
         syncWakeMACDraft()
         syncPlexMetadataDraft()
+        applyWakeStatus(controller.currentWakeStatus())
         refreshDiagnostics()
         refreshSharedExperienceState()
         premiumBillingService.onEntitlementsChanged = { [weak self] productIDs in
@@ -344,7 +349,6 @@ final class TVRemoteAppViewModel: ObservableObject {
         volumeSetTask?.cancel()
         volumeRefreshTask?.cancel()
         nowPlayingPollTask?.cancel()
-        wakeReconnectTask?.cancel()
         smartSceneRunTask?.cancel()
         automationTimer?.invalidate()
         reliabilityWatchdogTask?.cancel()
@@ -376,11 +380,32 @@ final class TVRemoteAppViewModel: ObservableObject {
         activeDevice?.name ?? "No TV Connected"
     }
 
+    var activeDeviceDisplayName: String {
+        guard let rawName = activeDevice?.name, !rawName.isEmpty else {
+            return "No TV Connected"
+        }
+        return Self.userFacingDeviceName(from: rawName)
+    }
+
     var statusText: String {
         if isWakeReconnectInProgress {
             return "Waking TV..."
         }
         return connectionState.shortLabel
+    }
+
+    var headerWatchingSummary: String? {
+        guard let state = effectiveNowPlayingState else { return nil }
+        let appName = state.appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appName.isEmpty else { return nil }
+
+        if let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty,
+           !title.localizedCaseInsensitiveContains("unavailable") {
+            return "Watching: \(appName) · \(title)"
+        }
+
+        return "Watching: \(appName)"
     }
 
     var connectionWhatChangedHint: String? {
@@ -649,6 +674,15 @@ final class TVRemoteAppViewModel: ObservableObject {
         )
     }
 
+    private var currentQuickActionContext: QuickActionContext {
+        QuickActionContext(
+            isConnected: supportsControls,
+            nowPlaying: effectiveNowPlayingState,
+            actualFamily: appContextState.family,
+            selectedProfile: selectedAppProfile
+        )
+    }
+
     var recentWatchingHistory: [TVWatchHistoryEntry] {
         Array(nowWatchingHistory.prefix(6))
     }
@@ -692,14 +726,23 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
     }
 
-    var appAwareControls: [AppMacro] {
+    var appAwareControls: [QuickActionDefinition] {
         guard supportsControls else { return [] }
-        return resolvedAppProfile?.quickActions ?? []
+        return quickActionResolver.panelActions(context: currentQuickActionContext)
     }
 
-    var dynamicAppControls: [DynamicAppControlAction] {
+    var dynamicAppControls: [QuickActionDefinition] {
         guard supportsControls else { return [] }
         return Array(appContextState.controls.prefix(4))
+    }
+
+    var hasDisabledQuickActions: Bool {
+        appAwareControls.contains(where: { !$0.isAvailable })
+    }
+
+    var quickActionAvailabilitySummary: String? {
+        guard hasDisabledQuickActions else { return nil }
+        return "Focus-sensitive actions stay disabled until Pulse can verify them safely."
     }
 
     var appContextHeaderText: String {
@@ -1057,7 +1100,7 @@ final class TVRemoteAppViewModel: ObservableObject {
         case "pro_mode":
             return "Pro Mode"
         case "enhance_tab":
-            return "Enhance"
+            return "Controls"
         case "settings_tab":
             return "Settings"
         case "devices_sheet":
@@ -1111,6 +1154,17 @@ final class TVRemoteAppViewModel: ObservableObject {
         let averageConnectTiming = timingTelemetry.averageConnectMs.map { "\($0)ms" } ?? "N/A"
         let p50ConnectTiming = timingTelemetry.p50ConnectMs.map { "\($0)ms" } ?? "N/A"
         let p95ConnectTiming = timingTelemetry.p95ConnectMs.map { "\($0)ms" } ?? "N/A"
+        let wakeTelemetry = snapshot.wakeTelemetry
+        let wakeSuccessTimestamp = wakeTelemetry.lastSuccessfulWakeAt.map { Self.diagnosticsFormatter.string(from: $0) } ?? "N/A"
+        let wakeConfidenceText = wakeTelemetry.confidenceScore.map { "\(Int(($0 * 100).rounded()))%" } ?? "N/A"
+        let wakeReconnectLatency = wakeTelemetry.lastReconnectLatencyMs.map { "\($0)ms" } ?? "N/A"
+        let quickActionTelemetry = quickActionDiagnosticsSnapshot
+        let quickActionUpdatedAt = quickActionTelemetry.lastUpdatedAt.map { Self.diagnosticsFormatter.string(from: $0) } ?? "N/A"
+        let quickActionEntries = quickActionTelemetry.recentEntries.prefix(5).map { entry in
+            let when = Self.diagnosticsFormatter.string(from: entry.timestamp)
+            let detail = entry.details.map { " • \($0)" } ?? ""
+            return "- \(when) • \(entry.actionTitle) • \(entry.strategyName) • \(entry.outcome)\(detail)"
+        }.joined(separator: "\n")
 
         return """
         Diagnostics Captured: \(timestamp)
@@ -1138,6 +1192,24 @@ final class TVRemoteAppViewModel: ObservableObject {
         Command Window: \(latencyTelemetry.windowSampleCount) samples • Success \(latencyTelemetry.successRatePercentText) • Timeout \(latencyTelemetry.timeoutCount)
         Last Command RTT: \(lastLatencyCommand) • \(lastLatencyLabel) • \(lastLatencyStatus)
         Now Playing Probe: \(snapshot.nowPlayingProbeSummary ?? "N/A")
+        Wake Capability: \(wakeTelemetry.capability?.rawValue ?? "unknown")
+        Wake Confidence: \(wakeConfidenceText)
+        Wake Requires Setup: \(wakeTelemetry.requiresSetup ? "yes" : "no")
+        Last Wake Success: \(wakeSuccessTimestamp)
+        Last Wake Method: \(wakeTelemetry.lastWakeMethod?.rawValue ?? "N/A")
+        Wake Reconnect Latency: \(wakeReconnectLatency)
+        Wake Consecutive Failures: \(wakeTelemetry.consecutiveFailures)
+        Wake Last Failure: \(wakeTelemetry.lastFailureCategory?.rawValue ?? "N/A")
+        Wake Diagnostics: \(wakeTelemetry.lastDiagnosticsSummary ?? "N/A")
+        Quick Action Updated At: \(quickActionUpdatedAt)
+        Quick Action Last: \(quickActionTelemetry.lastActionTitle ?? "N/A")
+        Quick Action Family: \(quickActionTelemetry.lastDetectedAppFamily?.title ?? "N/A")
+        Quick Action Strategy: \(quickActionTelemetry.lastStrategyName ?? "N/A")
+        Quick Action Plan: \(quickActionTelemetry.lastPlanSummary ?? "N/A")
+        Quick Action Outcome: \(quickActionTelemetry.lastOutcome ?? "N/A")
+        Quick Action Failure: \(quickActionTelemetry.lastFailureReason ?? "N/A")
+        Quick Action Recent:
+        \(quickActionEntries.isEmpty ? "- None" : quickActionEntries)
         Reliability (14d): \(reliabilitySnapshot.overallScore.map { "\($0)%" } ?? "N/A") • \(reliabilitySnapshot.overallLabel)
         Reliability Discovery: \(reliabilitySnapshot.discovery.successRatePercentText) (\(reliabilitySnapshot.discovery.successes)/\(reliabilitySnapshot.discovery.attempts))
         Reliability Connect: \(reliabilitySnapshot.connection.successRatePercentText) (\(reliabilitySnapshot.connection.successes)/\(reliabilitySnapshot.connection.attempts))
@@ -1204,6 +1276,10 @@ final class TVRemoteAppViewModel: ObservableObject {
         growthSnapshot = analyticsTracker.snapshot()
         premiumSnapshot = premiumAccessStore.snapshot()
         refreshSharedExperienceState()
+        Task { [weak self] in
+            guard let self else { return }
+            self.quickActionDiagnosticsSnapshot = await self.quickActionExecutionEngine.snapshot()
+        }
     }
 
     private func refreshSharedExperienceState() {
@@ -1975,15 +2051,8 @@ final class TVRemoteAppViewModel: ObservableObject {
         defaults.set(enabled, forKey: developerModeEnabledKey)
     }
 
-    func runDynamicAppControl(_ control: DynamicAppControlAction) {
-        let macro = AppMacro(
-            id: control.id,
-            title: control.title,
-            iconSystemName: control.iconSystemName,
-            isAccent: control.isAccent,
-            steps: control.steps
-        )
-        runAppProfileMacro(macro)
+    func runDynamicAppControl(_ control: QuickActionDefinition) {
+        runQuickAction(control)
     }
 
     func resumeContinueWatching(_ item: ContinueWatchingItem) {
@@ -2517,35 +2586,67 @@ final class TVRemoteAppViewModel: ObservableObject {
         send(.volumeUp)
     }
 
-    func runAppProfileMacro(_ macro: AppMacro) {
+    func runAppProfileMacro(_ action: QuickActionDefinition) {
+        runQuickAction(action)
+    }
+
+    private func runQuickAction(_ action: QuickActionDefinition) {
         cancelActiveSmartSceneRunIfNeeded()
         guard supportsControls else {
             transientErrorMessage = TVControllerError.notConnected.localizedDescription
             return
         }
 
-        let runID = UUID()
-        activeAppMacroRunID = runID
-        isRunningAppProfileMacro = true
+        let resolution = quickActionResolver.resolveExecution(
+            for: action,
+            context: currentQuickActionContext
+        )
 
-        let task = appMacroEngine.run(
-            macro: macro,
-            timing: selectedAppMacroTiming
-        ) { [weak self] command in
-            guard let self else { return false }
-            return await self.sendCommandAndHandleResult(command)
-        }
+        switch resolution {
+        case let .unavailable(reason, strategyName):
+            Task { [weak self] in
+                guard let self else { return }
+                await self.quickActionExecutionEngine.recordUnavailable(
+                    action: action,
+                    strategyName: strategyName,
+                    reason: reason
+                )
+                self.quickActionDiagnosticsSnapshot = await self.quickActionExecutionEngine.snapshot()
+                self.transientErrorMessage = reason.userFacingMessage
+            }
+            return
 
-        Task { [weak self] in
-            guard let self else { return }
-            let success = await task.value
-            guard self.activeAppMacroRunID == runID else { return }
-            self.activeAppMacroRunID = nil
-            self.isRunningAppProfileMacro = false
-            if success {
-                self.sceneStatusMessage = "Ran \(macro.title)."
-            } else if self.sceneStatusMessage == nil {
-                self.sceneStatusMessage = "Could not complete \(macro.title)."
+        case let .ready(plan):
+            let runID = UUID()
+            activeQuickActionRunID = runID
+            isRunningAppProfileMacro = true
+            sceneStatusMessage = nil
+
+            Task { [weak self] in
+                guard let self else { return }
+                let outcome = await self.quickActionExecutionEngine.execute(
+                    plan: plan,
+                    timing: self.selectedAppMacroTiming
+                ) { [weak self] command in
+                    guard let self else { return false }
+                    return await self.sendQuickActionCommand(command)
+                }
+
+                guard self.activeQuickActionRunID == runID else { return }
+                self.activeQuickActionRunID = nil
+                self.isRunningAppProfileMacro = false
+                self.quickActionDiagnosticsSnapshot = await self.quickActionExecutionEngine.snapshot()
+
+                switch outcome {
+                case .succeeded:
+                    self.sceneStatusMessage = "Ran \(action.title)."
+                case let .unavailable(reason):
+                    self.transientErrorMessage = reason.userFacingMessage
+                case let .rejected(reason):
+                    self.transientErrorMessage = reason
+                case let .failed(_, reason):
+                    self.transientErrorMessage = reason
+                }
             }
         }
     }
@@ -2561,9 +2662,6 @@ final class TVRemoteAppViewModel: ObservableObject {
 
     func powerOnTV() {
         cancelActiveSmartSceneRunIfNeeded()
-        wakeReconnectTask?.cancel()
-        wakeReconnectTask = nil
-        isWakeReconnectInProgress = false
         Task {
             if supportsControls {
                 wakeMACStatusMessage = "TV is already on."
@@ -2591,10 +2689,8 @@ final class TVRemoteAppViewModel: ObservableObject {
                         "success": "1"
                     ]
                 )
-                wakeMACStatusMessage = "Wake signal sent. Reconnecting automatically..."
-                startWakeReconnectLoop()
+                applyWakeStatus(controller.currentWakeStatus())
             } catch {
-                isWakeReconnectInProgress = false
                 recordReliability(.command, success: false)
                 recordGrowthEvent(
                     .commandResult,
@@ -2610,62 +2706,6 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
     }
 
-    private func startWakeReconnectLoop() {
-        wakeReconnectTask?.cancel()
-        isWakeReconnectInProgress = true
-        wakeReconnectTask = Task { [weak self] in
-            guard let self else { return }
-
-            // TVs can take several seconds to fully wake and open control sockets.
-            let delays: [UInt64] = [
-                900_000_000,
-                1_400_000_000,
-                2_000_000_000,
-                2_800_000_000,
-                3_800_000_000,
-                5_200_000_000
-            ]
-
-            for (index, delay) in delays.enumerated() {
-                guard !Task.isCancelled else { return }
-                try? await Task.sleep(nanoseconds: delay)
-                guard !Task.isCancelled else { return }
-
-                if self.connectionState.isConnected {
-                    self.wakeMACStatusMessage = "TV is awake and connected."
-                    self.refreshDiagnostics()
-                    self.wakeReconnectTask = nil
-                    self.isWakeReconnectInProgress = false
-                    return
-                }
-
-                await self.controller.reconnectToLastDeviceIfPossible()
-                if self.connectionState.isConnected {
-                    self.wakeMACStatusMessage = "TV is awake and connected."
-                    self.fixMyTVStatusMessage = nil
-                    self.refreshDiagnostics()
-                    self.wakeReconnectTask = nil
-                    self.isWakeReconnectInProgress = false
-                    return
-                }
-
-                // Mid-boot refresher pulse for TVs that miss the first packet.
-                if index == 2 {
-                    try? await self.controller.send(command: .powerOn)
-                }
-            }
-
-            if !self.connectionState.isConnected {
-                self.wakeMACStatusMessage = "Wake signal sent. TV is still booting."
-                self.fixMyTVStatusMessage = "Still waking TV. If needed, tap Fix My TV."
-                self.refreshDiagnostics()
-            }
-
-            self.wakeReconnectTask = nil
-            self.isWakeReconnectInProgress = false
-        }
-    }
-
     func reconnectCurrentTV() {
         fixMyTVStatusMessage = "Reconnecting..."
         fixMyTVWhatChangedHint = nil
@@ -2673,7 +2713,7 @@ final class TVRemoteAppViewModel: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
-            await self.controller.reconnectToLastDeviceIfPossible()
+            await self.controller.reconcileSessionHealthIfNeeded()
             if self.connectionState.isConnected {
                 Haptics.success()
                 self.fixMyTVStatusMessage = "Reconnected."
@@ -2751,11 +2791,11 @@ final class TVRemoteAppViewModel: ObservableObject {
     }
 
     private func prepareConnectionForWidgetCommand() async -> Bool {
-        if supportsControls {
-            return true
+        let wasConnected = supportsControls
+        await controller.reconcileSessionHealthIfNeeded()
+        guard !wasConnected else {
+            return supportsControls
         }
-
-        await controller.reconnectToLastDeviceIfPossible()
         await refreshInputSources()
         await refreshVolumeState()
         await refreshQuickLaunchApps()
@@ -3165,7 +3205,7 @@ final class TVRemoteAppViewModel: ObservableObject {
             beginDiscoveryReliabilityAttempt(source: "foreground")
             Task {
                 await syncPremiumEntitlements()
-                await controller.reconnectToLastDeviceIfPossible()
+                await controller.reconcileSessionHealthIfNeeded()
                 await refreshVolumeState()
                 await refreshQuickLaunchApps()
                 await refreshNowPlayingState()
@@ -3285,6 +3325,11 @@ final class TVRemoteAppViewModel: ObservableObject {
             self.syncWakeMACDraft()
             self.refreshDiagnostics()
         }
+        controller.onWakeStatusChanged = { [weak self] status in
+            guard let self else { return }
+            self.applyWakeStatus(status)
+            self.refreshDiagnostics()
+        }
         controller.onStateChanged = { [weak self] state in
             guard let self else { return }
 
@@ -3309,9 +3354,6 @@ final class TVRemoteAppViewModel: ObservableObject {
             case .connected:
                 self.connectionRecoveryService.reset()
                 self.resetCommandFailureTracking()
-                self.wakeReconnectTask?.cancel()
-                self.wakeReconnectTask = nil
-                self.isWakeReconnectInProgress = false
                 self.maybePresentPhoneButtonsVolumePrompt(trigger: .connected)
                 if case .reconnecting = previousState {
                     self.hapticManager.reconnectSuccess()
@@ -3347,9 +3389,6 @@ final class TVRemoteAppViewModel: ObservableObject {
             case .idle:
                 self.connectionRecoveryService.reset()
                 self.resetCommandFailureTracking()
-                self.wakeReconnectTask?.cancel()
-                self.wakeReconnectTask = nil
-                self.isWakeReconnectInProgress = false
                 self.isAutoReconnectTrackingActive = false
             default:
                 break
@@ -3359,9 +3398,8 @@ final class TVRemoteAppViewModel: ObservableObject {
                 self.resetCommandFailureTracking()
                 self.consecutiveHealthCheckFailures = 0
                 self.sceneCopilotContextSuggestions = []
-                self.activeAppMacroRunID = nil
+                self.activeQuickActionRunID = nil
                 self.isRunningAppProfileMacro = false
-                self.appMacroEngine.cancelCurrentMacro()
                 self.inFlightContinuousCommandKeys.removeAll()
                 self.pendingContinuousCommands.removeAll()
                 self.stopNowPlayingPolling(clearState: true)
@@ -3375,6 +3413,35 @@ final class TVRemoteAppViewModel: ObservableObject {
                 await self?.refreshVolumeState()
                 await self?.refreshQuickLaunchApps()
                 await self?.refreshNowPlayingState()
+            }
+        }
+    }
+
+    private func applyWakeStatus(_ status: TVWakeUIStatus) {
+        isWakeReconnectInProgress = status.isInProgress
+
+        switch status {
+        case .idle:
+            if !supportsControls {
+                wakeMACStatusMessage = nil
+            }
+        case .inProgress(_, _):
+            wakeMACStatusMessage = status.message
+            fixMyTVStatusMessage = nil
+        case let .success(message):
+            wakeMACStatusMessage = message
+            fixMyTVStatusMessage = nil
+        case let .uncertain(message, suggestedAction):
+            wakeMACStatusMessage = message
+            if suggestedAction == .retry {
+                fixMyTVStatusMessage = "Wake is still uncertain. Try again or open Fix My TV."
+            }
+        case let .failure(_, suggestedAction):
+            wakeMACStatusMessage = status.message
+            if suggestedAction == .openWakeSetup {
+                fixMyTVStatusMessage = "Complete Wake-on-LAN setup in Devices to power on this TV."
+            } else if suggestedAction == .retry {
+                fixMyTVStatusMessage = "Wake attempt failed. Try again or run Fix My TV."
             }
         }
     }
@@ -4137,7 +4204,7 @@ final class TVRemoteAppViewModel: ObservableObject {
 
         if !supportsControls {
             sceneStatusMessage = "Reconnecting before scene..."
-            await controller.reconnectToLastDeviceIfPossible()
+            await controller.reconcileSessionHealthIfNeeded()
             refreshDiagnostics()
             if supportsControls {
                 sceneStatusMessage = "Running \(scene.name)..."
@@ -5090,7 +5157,7 @@ final class TVRemoteAppViewModel: ObservableObject {
 
         isAutoReconnectTrackingActive = true
         fixMyTVStatusMessage = "Recovering connection..."
-        await controller.reconnectToLastDeviceIfPossible()
+        await controller.reconcileSessionHealthIfNeeded()
         refreshDiagnostics()
     }
 
@@ -5169,7 +5236,7 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
 
         if requiresConnection && !supportsControls {
-            await controller.reconnectToLastDeviceIfPossible()
+            await controller.reconcileSessionHealthIfNeeded()
             refreshDiagnostics()
             guard supportsControls else {
                 transientErrorMessage = TVControllerError.notConnected.localizedDescription
@@ -5237,6 +5304,11 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
     }
 
+    @MainActor
+    private func sendQuickActionCommand(_ command: TVCommand) async -> Bool {
+        await sendCommandAndHandleResult(command)
+    }
+
     private func registerCommandFailureIfNeeded(
         error: Error,
         command: TVCommand,
@@ -5273,7 +5345,7 @@ final class TVRemoteAppViewModel: ObservableObject {
         isAutoReconnectTrackingActive = true
         fixMyTVStatusMessage = "Connection looks stale. Restoring control..."
 
-        await controller.reconnectToLastDeviceIfPossible()
+        await controller.reconcileSessionHealthIfNeeded()
         refreshDiagnostics()
 
         if connectionState.isConnected {
@@ -5757,6 +5829,26 @@ final class TVRemoteAppViewModel: ObservableObject {
         }
 
         return "Likely network change or TV power state change."
+    }
+
+    private static func userFacingDeviceName(from rawName: String) -> String {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ipv4SuffixPattern = #"\s*\((?:\d{1,3}\.){3}\d{1,3}\)$"#
+        if let regex = try? NSRegularExpression(pattern: ipv4SuffixPattern),
+           let match = regex.firstMatch(
+               in: trimmed,
+               range: NSRange(location: 0, length: trimmed.utf16.count)
+           ),
+           match.range.location != NSNotFound {
+            let stripped = regex.stringByReplacingMatches(
+                in: trimmed,
+                range: NSRange(location: 0, length: trimmed.utf16.count),
+                withTemplate: ""
+            )
+            let candidate = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+            return candidate.isEmpty ? trimmed : candidate
+        }
+        return trimmed
     }
 
     private static func analyticsSafe(_ value: String, maxLength: Int = 72) -> String {

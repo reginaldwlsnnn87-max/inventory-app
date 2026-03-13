@@ -79,4 +79,49 @@ final class ImmediateReconnectPolicyTests: XCTestCase {
 
         XCTAssertFalse(allowed)
     }
+
+    func testForcedReconnectAllowsRecoveryWhilePreviouslyConnected() {
+        var policy = ImmediateReconnectPolicy(cooldown: 1.0)
+
+        let allowed = policy.beginForcedRequest(
+            now: Date(),
+            hasInFlightTask: false,
+            hasScheduledReconnect: false,
+            isConnectionStateInFlight: false
+        )
+
+        XCTAssertTrue(allowed)
+    }
+
+    func testForcedReconnectStillHonorsCooldownAndInFlightGuards() {
+        var policy = ImmediateReconnectPolicy(cooldown: 1.0)
+        let baseDate = Date(timeIntervalSince1970: 3_000)
+
+        XCTAssertTrue(
+            policy.beginForcedRequest(
+                now: baseDate,
+                hasInFlightTask: false,
+                hasScheduledReconnect: false,
+                isConnectionStateInFlight: false
+            )
+        )
+
+        XCTAssertFalse(
+            policy.beginForcedRequest(
+                now: baseDate.addingTimeInterval(0.4),
+                hasInFlightTask: false,
+                hasScheduledReconnect: false,
+                isConnectionStateInFlight: false
+            )
+        )
+
+        XCTAssertFalse(
+            policy.beginForcedRequest(
+                now: baseDate.addingTimeInterval(1.2),
+                hasInFlightTask: true,
+                hasScheduledReconnect: false,
+                isConnectionStateInFlight: false
+            )
+        )
+    }
 }

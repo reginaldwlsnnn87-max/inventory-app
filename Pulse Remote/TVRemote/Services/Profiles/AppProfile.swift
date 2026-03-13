@@ -1,6 +1,6 @@
 import Foundation
 
-enum AppProfileID: String, CaseIterable, Codable, Hashable, Identifiable {
+enum AppProfileID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case primeVideo
     case disneyPlus
     case hulu
@@ -25,7 +25,7 @@ enum AppProfileID: String, CaseIterable, Codable, Hashable, Identifiable {
     }
 }
 
-enum AppProfileSelection: String, CaseIterable, Codable, Hashable, Identifiable {
+enum AppProfileSelection: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case auto
     case none
     case primeVideo
@@ -73,7 +73,7 @@ enum AppProfileSelection: String, CaseIterable, Codable, Hashable, Identifiable 
     }
 }
 
-enum AppMacroTiming: String, CaseIterable, Codable, Hashable, Identifiable {
+enum AppMacroTiming: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case slow
     case normal
     case fast

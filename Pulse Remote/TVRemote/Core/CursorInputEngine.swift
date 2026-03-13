@@ -26,6 +26,9 @@ struct CursorInputThresholds: Equatable {
 
     // Scrub / drag mode.
     var scrubLongPressMs: Double = 280
+    /// Scrub should only activate from a mostly-stationary hold. If movement crosses this
+    /// threshold, the interaction is treated as cursor intent and scrub activation is rejected.
+    var scrubActivationMovementAllowance: CGFloat = 8
     var scrubStepDistance: CGFloat = 14
     var scrubVelocityForMaxRate: CGFloat = 820
     var scrubAccelerationExponent: CGFloat = 1.08
@@ -120,6 +123,8 @@ struct CursorInputEngine {
     mutating func beginScrub(at timestamp: TimeInterval) -> [CursorInputOutput] {
         guard smartPlaybackControlEnabled else { return [] }
         guard state != .scrubbing else { return [] }
+        guard totalMovementSinceTouchBegan <= thresholds.scrubActivationMovementAllowance else { return [] }
+        guard state == .clickPending || state == .aiming else { return [] }
         scrubWasActivatedInCurrentTouch = true
         state = .scrubbing
         scrubHorizontalAccumulator = 0

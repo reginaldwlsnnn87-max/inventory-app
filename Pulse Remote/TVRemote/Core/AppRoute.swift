@@ -12,7 +12,7 @@ enum AppRootTab: String, CaseIterable, Hashable, Identifiable {
         case .remote:
             return "Remote"
         case .enhance:
-            return "Enhance"
+            return "Controls"
         case .settings:
             return "Settings"
         }
@@ -23,7 +23,7 @@ enum AppRootTab: String, CaseIterable, Hashable, Identifiable {
         case .remote:
             return "dot.radiowaves.left.and.right"
         case .enhance:
-            return "sparkles.tv.fill"
+            return "slider.horizontal.3"
         case .settings:
             return "gearshape.fill"
         }

@@ -15,7 +15,7 @@ struct MediaControlRow: View {
                 id: "media.vol_down",
                 title: "Vol -",
                 systemImage: "speaker.minus.fill",
-                isAccent: false,
+                tone: .utility,
                 isEnabled: isEnabled,
                 action: onVolumeDown
             ),
@@ -23,7 +23,7 @@ struct MediaControlRow: View {
                 id: "media.play_pause",
                 title: "Play",
                 systemImage: "playpause.fill",
-                isAccent: activeCommandKeys.contains("play_pause"),
+                tone: activeCommandKeys.contains("play_pause") ? .utility : .secondary,
                 isEnabled: isEnabled,
                 action: onPlayPause
             ),
@@ -31,7 +31,7 @@ struct MediaControlRow: View {
                 id: "media.mute",
                 title: isMuted ? "Unmute" : "Mute",
                 systemImage: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                isAccent: isMuted,
+                tone: isMuted ? .primary : .utility,
                 isEnabled: isEnabled,
                 action: onMute
             ),
@@ -39,7 +39,7 @@ struct MediaControlRow: View {
                 id: "media.vol_up",
                 title: "Vol +",
                 systemImage: "speaker.plus.fill",
-                isAccent: false,
+                tone: .utility,
                 isEnabled: isEnabled,
                 action: onVolumeUp
             )

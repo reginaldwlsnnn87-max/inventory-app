@@ -36,7 +36,19 @@ enum TrackpadCursorProfile: String, CaseIterable, Codable, Hashable, Identifiabl
                 jitterSpeedThreshold: 12
             )
         case .balanced:
-            return .init()
+            return .init(
+                lowSpeedSmoothingTimeConstant: 0.054,
+                highSpeedSmoothingTimeConstant: 0.022,
+                smoothingTransitionSpeed: 610,
+                baseGain: 1.02,
+                lowSpeedPrecisionGain: 0.76,
+                precisionSpeedThreshold: 122,
+                accelerationMidpoint: 510,
+                maxAccelerationBoost: 2.55,
+                accelerationExponent: 1.24,
+                jitterDeltaThreshold: 0.27,
+                jitterSpeedThreshold: 13
+            )
         case .fast:
             return .init(
                 lowSpeedSmoothingTimeConstant: 0.048,

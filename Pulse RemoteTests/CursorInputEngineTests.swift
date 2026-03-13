@@ -60,6 +60,32 @@ final class CursorInputEngineTests: XCTestCase {
         XCTAssertTrue(endOutputs.contains(.scrubModeChanged(false)))
     }
 
+    func testScrubDoesNotActivateAfterMeaningfulMovement() {
+        var engine = CursorInputEngine()
+        _ = engine.beginTouch(at: 0.0)
+
+        _ = engine.updateMovement(
+            rawDelta: CGPoint(x: 12, y: 0),
+            transformedDelta: CGPoint(x: 12, y: 0),
+            timestamp: 0.05
+        )
+
+        let outputs = engine.beginScrub(at: 0.32)
+        XCTAssertFalse(outputs.contains(.scrubModeChanged(true)))
+        XCTAssertNotEqual(engine.state, .scrubbing)
+    }
+
+    func testScrubCanActivateAfterMostlyStationaryHold() {
+        var engine = CursorInputEngine()
+        _ = engine.beginTouch(at: 0.0)
+
+        engine.recordTouchDrift(delta: CGPoint(x: 2, y: 1), timestamp: 0.06)
+        let outputs = engine.beginScrub(at: 0.32)
+
+        XCTAssertTrue(outputs.contains(.scrubModeChanged(true)))
+        XCTAssertEqual(engine.state, .scrubbing)
+    }
+
     func testClickDoesNotEmitPointerResetOrWarp() {
         var engine = CursorInputEngine()
         _ = engine.beginTouch(at: 0.0)

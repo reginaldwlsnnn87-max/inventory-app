@@ -38,6 +38,7 @@ protocol TVController: AnyObject {
     var onKnownDevicesChanged: (([TVDevice]) -> Void)? { get set }
     var onStateChanged: ((TVConnectionState) -> Void)? { get set }
     var onPointerTransportMetrics: ((TVPointerTransportMetrics) -> Void)? { get set }
+    var onWakeStatusChanged: ((TVWakeUIStatus) -> Void)? { get set }
 
     var currentDevice: TVDevice? { get }
     var knownDevices: [TVDevice] { get }
@@ -60,6 +61,8 @@ protocol TVController: AnyObject {
     func ping() async -> Bool
     func diagnosticsSnapshot() -> TVDiagnosticsSnapshot
     func reconnectToLastDeviceIfPossible() async
+    func reconcileSessionHealthIfNeeded() async
+    func currentWakeStatus() -> TVWakeUIStatus
     func updateWakeMACAddress(_ macAddress: String?, for deviceID: String?) throws
     func plexMetadataConfiguration() -> TVPlexMetadataConfiguration
     func updatePlexMetadataConfiguration(serverURL: String, token: String) throws
