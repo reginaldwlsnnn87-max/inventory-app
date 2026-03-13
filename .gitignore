@@ -11,3 +11,6 @@ xcuserdata/
 # Swift Playgrounds
 timeline.xctimeline
 playground.xcworkspace
+
+# Local Xcode build outputs
+build/
