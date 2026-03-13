@@ -102,6 +102,13 @@ enum TVPremiumFeature: String, CaseIterable, Codable {
     }
 }
 
+struct TVPremiumHighlight: Identifiable, Equatable {
+    let id: String
+    let iconSystemName: String
+    let title: String
+    let detail: String
+}
+
 struct TVPremiumSnapshot: Equatable {
     let tier: TVPremiumTier
     let isTrialActive: Bool

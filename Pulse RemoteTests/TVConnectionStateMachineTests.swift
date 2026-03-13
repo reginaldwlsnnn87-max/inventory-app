@@ -1,6 +1,7 @@
 import XCTest
-@testable import inventory_app
+@testable import Pulse_Remote
 
+@MainActor
 final class TVConnectionStateMachineTests: XCTestCase {
     func testStateMachineTransitionOrderForHappyPath() {
         var machine = TVConnectionStateMachine()
@@ -22,4 +23,3 @@ final class TVConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(machine.transition(.beginReconnect(device)), .reconnecting(device: device))
     }
 }
-

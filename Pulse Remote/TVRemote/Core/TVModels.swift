@@ -61,7 +61,7 @@ extension TVDevice {
     }
 }
 
-enum TVCommand: Equatable {
+enum TVCommand: Equatable, Sendable {
     case up
     case down
     case left
@@ -70,6 +70,7 @@ enum TVCommand: Equatable {
     case back
     case home
     case menu
+    case search
     case volumeUp
     case volumeDown
     case setVolume(Int)
@@ -79,6 +80,37 @@ enum TVCommand: Equatable {
     case launchApp(String)
     case inputSwitch(String)
     case keyboardText(String)
+}
+
+enum TVAppAwareAction: String, Equatable, Hashable {
+    case skipIntro
+    case nextEpisode
+    case search
+    case browse
+    case back
+    case home
+}
+
+struct TVAppAwareControl: Identifiable, Equatable, Hashable {
+    let id: String
+    let title: String
+    let iconSystemName: String
+    let action: TVAppAwareAction
+    let isAccent: Bool
+
+    init(
+        id: String,
+        title: String,
+        iconSystemName: String,
+        action: TVAppAwareAction,
+        isAccent: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.iconSystemName = iconSystemName
+        self.action = action
+        self.isAccent = isAccent
+    }
 }
 
 struct TVAppShortcut: Identifiable, Equatable, Hashable {
@@ -192,7 +224,114 @@ struct TVVolumeState: Equatable {
     let isMuted: Bool
 }
 
-enum TVNowPlayingSource: String, Codable, Equatable {
+struct TVPointerInputMetrics: Equatable, Sendable {
+    let moveInputPerSecond: Double
+    let moveOutputPerSecond: Double
+    let scrubInputPerSecond: Double
+    let scrubOutputPerSecond: Double
+    let tapInputPerSecond: Double
+    let tapOutputPerSecond: Double
+    let droppedMoveEvents: Int
+    let droppedTapEvents: Int
+    let isEventStorming: Bool
+
+    static let empty = TVPointerInputMetrics(
+        moveInputPerSecond: 0,
+        moveOutputPerSecond: 0,
+        scrubInputPerSecond: 0,
+        scrubOutputPerSecond: 0,
+        tapInputPerSecond: 0,
+        tapOutputPerSecond: 0,
+        droppedMoveEvents: 0,
+        droppedTapEvents: 0,
+        isEventStorming: false
+    )
+}
+
+struct TVPointerTransportMetrics: Equatable, Sendable {
+    let inputPerSecond: Double
+    let sendPerSecond: Double
+    let averageDelayMs: Double
+    let droppedMoveEvents: Int
+    let duplicateMoveEvents: Int
+    let isEventStorming: Bool
+
+    static let empty = TVPointerTransportMetrics(
+        inputPerSecond: 0,
+        sendPerSecond: 0,
+        averageDelayMs: 0,
+        droppedMoveEvents: 0,
+        duplicateMoveEvents: 0,
+        isEventStorming: false
+    )
+}
+
+struct TVConnectionTimingTelemetry: Equatable, Sendable {
+    let lastDiscoveryMs: Int?
+    let lastConnectMs: Int?
+    let averageConnectMs: Int?
+    let lastReconnectMs: Int?
+    let connectSampleCount: Int
+    let p50ConnectMs: Int?
+    let p95ConnectMs: Int?
+
+    static let empty = TVConnectionTimingTelemetry(
+        lastDiscoveryMs: nil,
+        lastConnectMs: nil,
+        averageConnectMs: nil,
+        lastReconnectMs: nil,
+        connectSampleCount: 0,
+        p50ConnectMs: nil,
+        p95ConnectMs: nil
+    )
+}
+
+struct TVConnectionTimingStatistics: Equatable, Sendable {
+    let sampleCount: Int
+    let averageMs: Int?
+    let p50Ms: Int?
+    let p95Ms: Int?
+
+    static func build(from samples: [Int]) -> TVConnectionTimingStatistics {
+        guard !samples.isEmpty else {
+            return TVConnectionTimingStatistics(
+                sampleCount: 0,
+                averageMs: nil,
+                p50Ms: nil,
+                p95Ms: nil
+            )
+        }
+
+        let sorted = samples.sorted()
+        let sampleCount = sorted.count
+        let average = Int((Double(sorted.reduce(0, +)) / Double(sampleCount)).rounded())
+
+        func percentile(_ p: Double) -> Int {
+            let clamped = min(max(p, 0), 1)
+            let rawIndex = clamped * Double(sampleCount - 1)
+            let lowerIndex = Int(floor(rawIndex))
+            let upperIndex = Int(ceil(rawIndex))
+
+            if lowerIndex == upperIndex {
+                return sorted[lowerIndex]
+            }
+
+            let weight = rawIndex - Double(lowerIndex)
+            let lowerValue = Double(sorted[lowerIndex])
+            let upperValue = Double(sorted[upperIndex])
+            return Int((lowerValue + (upperValue - lowerValue) * weight).rounded())
+        }
+
+        return TVConnectionTimingStatistics(
+            sampleCount: sampleCount,
+            averageMs: average,
+            p50Ms: percentile(0.50),
+            p95Ms: percentile(0.95)
+        )
+    }
+}
+
+enum TVNowPlayingSource: String, Codable, Equatable, Sendable {
     case app
     case media
     case liveTV
@@ -209,7 +348,7 @@ enum TVNowPlayingSource: String, Codable, Equatable {
     }
 }
 
-enum TVNowPlayingConfidence: String, Codable, Equatable {
+enum TVNowPlayingConfidence: String, Codable, Equatable, Sendable {
     case high
     case medium
     case low
@@ -237,7 +376,7 @@ enum TVNowPlayingConfidence: String, Codable, Equatable {
     }
 }
 
-struct TVNowPlayingState: Equatable {
+struct TVNowPlayingState: Equatable, Sendable {
     let appName: String
     let appID: String?
     let title: String?
@@ -349,6 +488,7 @@ struct TVDiagnosticsSnapshot: Equatable {
     let reconnectAttempts: Int
     let commandRetryCount: Int
     let pingFailureCount: Int
+    let controlSendTimeoutCount: Int
     let lastAutoRecoveryAt: Date?
     let lastErrorCode: Int?
     let lastErrorMessage: String?
@@ -358,6 +498,20 @@ struct TVDiagnosticsSnapshot: Equatable {
     let supportedCapabilities: [TVCapability]
     let nowPlayingProbeSummary: String?
     let commandLatencyTelemetry: TVCommandLatencyTelemetry
+    let connectionTimingTelemetry: TVConnectionTimingTelemetry
+    let wakeTelemetry: TVWakeDiagnosticsSnapshot
+}
+
+struct TVWakeDiagnosticsSnapshot: Equatable {
+    let capability: TVWakeCapabilityState?
+    let confidenceScore: Double?
+    let requiresSetup: Bool
+    let lastSuccessfulWakeAt: Date?
+    let lastWakeMethod: TVWakeMethod?
+    let lastReconnectLatencyMs: Int?
+    let consecutiveFailures: Int
+    let lastFailureCategory: TVWakeFailureCategory?
+    let lastDiagnosticsSummary: String?
 }
 
 struct TVCommandLatencyTelemetry: Equatable {
@@ -817,6 +971,7 @@ extension TVDiagnosticsSnapshot {
         reconnectAttempts: 0,
         commandRetryCount: 0,
         pingFailureCount: 0,
+        controlSendTimeoutCount: 0,
         lastAutoRecoveryAt: nil,
         lastErrorCode: nil,
         lastErrorMessage: nil,
@@ -825,7 +980,19 @@ extension TVDiagnosticsSnapshot {
         serviceNames: [],
         supportedCapabilities: [],
         nowPlayingProbeSummary: nil,
-        commandLatencyTelemetry: .empty
+        commandLatencyTelemetry: .empty,
+        connectionTimingTelemetry: .empty,
+        wakeTelemetry: TVWakeDiagnosticsSnapshot(
+            capability: nil,
+            confidenceScore: nil,
+            requiresSetup: false,
+            lastSuccessfulWakeAt: nil,
+            lastWakeMethod: nil,
+            lastReconnectLatencyMs: nil,
+            consecutiveFailures: 0,
+            lastFailureCategory: nil,
+            lastDiagnosticsSummary: nil
+        )
     )
 }
 
@@ -892,6 +1059,8 @@ extension TVCommand {
             return "home"
         case .menu:
             return "menu"
+        case .search:
+            return "search"
         case .mute:
             return "mute"
         case .powerOff:

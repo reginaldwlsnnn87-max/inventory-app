@@ -1,5 +1,5 @@
 import XCTest
-@testable import inventory_app
+@testable import Pulse_Remote
 
 private final class InMemoryKeyValueStore: TVKeyValueStore {
     private var values: [String: Any] = [:]

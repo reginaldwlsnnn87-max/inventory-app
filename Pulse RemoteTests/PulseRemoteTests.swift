@@ -1,5 +1,5 @@
 import XCTest
-@testable import inventory_app
+@testable import Pulse_Remote
 
 final class InventoryAppTests: XCTestCase {
     @MainActor

@@ -121,9 +121,15 @@ final class LGWebOSClient {
         case .channelDown:
             _ = try await request(uri: "ssap://tv/channelDown")
         case .play:
-            _ = try await sendButton("PLAY")
+            _ = try await sendMediaControl(
+                uri: "ssap://media.controls/play",
+                fallbackButton: "PLAY"
+            )
         case .pause:
-            _ = try await sendButton("PAUSE")
+            _ = try await sendMediaControl(
+                uri: "ssap://media.controls/pause",
+                fallbackButton: "PAUSE"
+            )
         case .stop:
             _ = try await sendButton("STOP")
         case .rewind:
@@ -145,6 +151,14 @@ final class LGWebOSClient {
             uri: "ssap://com.webos.service.networkinput/sendButton",
             payload: ["name": name]
         )
+    }
+
+    private func sendMediaControl(uri: String, fallbackButton: String) async throws -> JSON {
+        do {
+            return try await request(uri: uri)
+        } catch {
+            return try await sendButton(fallbackButton)
+        }
     }
 
     private func request(uri: String, payload: JSON? = nil) async throws -> JSON {

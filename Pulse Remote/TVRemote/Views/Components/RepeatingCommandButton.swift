@@ -50,9 +50,12 @@ struct RepeatingCommandButton<Label: View>: View {
         guard repeatTask == nil else { return }
         repeatTask = Task {
             try? await Task.sleep(nanoseconds: initialDelayNanoseconds)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                Haptics.repeatStarted()
+            }
             while !Task.isCancelled {
                 await MainActor.run {
-                    Haptics.tap()
                     action()
                 }
                 try? await Task.sleep(nanoseconds: repeatDelayNanoseconds)

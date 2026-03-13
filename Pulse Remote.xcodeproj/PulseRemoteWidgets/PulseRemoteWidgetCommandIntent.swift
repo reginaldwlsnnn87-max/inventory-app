@@ -157,12 +157,48 @@ private struct PulseRemoteWidgetCommandRunner {
         case .volumeDown:
             _ = try await client.request(uri: "ssap://audio/volumeDown", timeout: 2.2)
         case .playPause:
+            let playbackState = try? await client.currentPlaybackIsPlaying()
+            var lastError: Error?
+
+            if let isPlaying = playbackState {
+                do {
+                    _ = try await client.request(
+                        uri: isPlaying ? "ssap://media.controls/pause" : "ssap://media.controls/play",
+                        timeout: 2.2
+                    )
+                    return
+                } catch {
+                    lastError = error
+                }
+            }
+
+            do {
+                _ = try await client.request(uri: "ssap://media.controls/playPause", timeout: 2.2)
+                return
+            } catch {
+                lastError = error
+            }
+
             do {
                 try await client.sendButton("PLAYPAUSE")
+                return
             } catch {
-                let isPlaying = (try? await client.currentPlaybackIsPlaying()) ?? false
-                try await client.sendButton(isPlaying ? "PAUSE" : "PLAY")
+                lastError = error
             }
+
+            if let isPlaying = playbackState {
+                do {
+                    try await client.sendButton(isPlaying ? "PAUSE" : "PLAY")
+                    return
+                } catch {
+                    lastError = error
+                }
+            }
+
+            if let lastError {
+                throw lastError
+            }
+            throw PulseWidgetIntentError.requestRejected("Play/Pause is unavailable for the current app.")
         case .volumeUp:
             _ = try await client.request(uri: "ssap://audio/volumeUp", timeout: 2.2)
         case .mute:

@@ -1,11 +1,14 @@
 import Foundation
 import Network
+import OSLog
 
 @MainActor
 final class LGWebOSController: TVController {
     var onDevicesChanged: (([TVDevice]) -> Void)?
     var onKnownDevicesChanged: (([TVDevice]) -> Void)?
     var onStateChanged: ((TVConnectionState) -> Void)?
+    var onPointerTransportMetrics: ((TVPointerTransportMetrics) -> Void)?
+    var onWakeStatusChanged: ((TVWakeUIStatus) -> Void)?
 
     private(set) var currentDevice: TVDevice?
     private(set) var knownDevices: [TVDevice]
@@ -18,6 +21,7 @@ final class LGWebOSController: TVController {
     private let defaults: UserDefaults
     private let commandLimiter = CommandRateLimiter()
     private let commandExecutionGate = CommandExecutionGate()
+    private let connectionExecutionGate = CommandExecutionGate()
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "com.reggieboi.tvremote.path")
 
@@ -31,6 +35,8 @@ final class LGWebOSController: TVController {
     private var reconnectAttemptCount = 0
     private var silentKeepAliveFailureCount = 0
     private var lastCommandDispatchAt = Date.distantPast
+    private var lastSessionHealthyAt = Date.distantPast
+    private var lastSessionHealthProbeAt = Date.distantPast
     private var isNetworkReachable = true
     private var suppressNextDisconnectFailure = false
     private var buttonTransportMode: LGButtonTransportMode = .ssapSendButton
@@ -39,6 +45,9 @@ final class LGWebOSController: TVController {
     private var reconnectAttemptsTotal = 0
     private var commandRetryCount = 0
     private var pingFailureCount = 0
+    private var controlSendTimeoutCount = 0
+    private var immediateReconnectTask: Task<Void, Never>?
+    private var immediateReconnectPolicy = ImmediateReconnectPolicy(cooldown: 1.0)
     private var lastAutoRecoveryAt: Date?
     private var markNextReconnectAsAutoRecovery = false
     private var appNameCacheByID: [String: String] = [:]
@@ -47,14 +56,21 @@ final class LGWebOSController: TVController {
     private let controlCommandTimeout: TimeInterval = 1.4
     private let stateQueryTimeout: TimeInterval = 1.9
     private let pingTimeout: TimeInterval = 1.2
-    private let silentKeepAliveInterval: TimeInterval = 18
-    private let silentKeepAliveTimeout: TimeInterval = 1.0
-    private let silentKeepAliveCommandGracePeriod: TimeInterval = 4
+    // Keepalive drives unattended self-heal while the app stays open.
+    // A shorter cadence helps recover from stale sessions before users notice.
+    private let silentKeepAliveInterval: TimeInterval = 12
+    private let silentKeepAliveTimeout: TimeInterval = 1.8
+    private let silentKeepAliveRecoveryProbeTimeout: TimeInterval = 1.8
+    private let silentKeepAliveFailureThreshold = 2
     private let launchDataTimeout: TimeInterval = 3.2
     private let metadataProbeTimeout: TimeInterval = 1.25
     private let plexMetadataTimeout: TimeInterval = 2.0
     private let plexMetadataRequestCooldown: TimeInterval = 4.0
-    private let reconnectRegistrationTimeout: TimeInterval = 3.2
+    private let idleCommandPreflightThreshold: TimeInterval = 65
+    private let idleCommandPreflightPingTimeout: TimeInterval = 0.65
+    private let sessionHealthProbeCooldown: TimeInterval = 1.0
+    private let reconnectRegistrationTimeout: TimeInterval = 8.0
+    private let reconnectRegistrationTimeoutWithoutClientKey: TimeInterval = 18.0
     private let pairingRegistrationTimeout: TimeInterval = 30.0
     private let fallbackEndpointProbeTimeout: TimeInterval = 0.25
     private let plexServerURLDefaultsKey = "tvremote.metadata.plex.server_url.v1"
@@ -67,6 +83,43 @@ final class LGWebOSController: TVController {
     private let appSpecificNowPlayingProbeCooldown: TimeInterval = 9
     private var commandLatencyEvents: [CommandLatencyEvent] = []
     private let commandLatencyWindowSize = 80
+    private var discoveryScanStartedAt: Date?
+    private var hasRecordedDiscoveryDurationForCurrentScan = false
+    private var lastDiscoveryDurationMs: Int?
+    private var recentConnectDurationsMs: [Int] = []
+    private var lastConnectDurationMs: Int?
+    private var lastReconnectDurationMs: Int?
+    private let connectDurationWindowSize = 12
+    private let telemetryLogger = Logger(subsystem: "com.reggieboi.pulseremote", category: "ConnectionTelemetry")
+    private lazy var wakeProfileStore = DeviceWakeStore(defaults: defaults)
+    private lazy var wakeDiagnosticsLogger = WakeDiagnosticsLogger()
+    private lazy var wakeManager: WakeManager = {
+        let manager = WakeManager(
+            profileStore: wakeProfileStore,
+            packetSender: WakePacketSender(),
+            verificationEngine: WakeVerificationEngine(),
+            diagnostics: wakeDiagnosticsLogger,
+            resolveSelectedDevice: { [weak self] in
+                guard let self else { return nil }
+                return self.currentDevice ?? self.knownDevicesStore.lastConnectedDevice()
+            },
+            isConnected: { [weak self] in
+                self?.stateMachine.state.isConnected ?? false
+            },
+            reconnect: { [weak self] candidate in
+                guard let self else { return }
+                await self.reconnectWakeSession(using: candidate)
+            },
+            rediscover: { [weak self] profile in
+                guard let self else { return nil }
+                return await self.rediscoverWakeCandidate(for: profile)
+            }
+        )
+        manager.onStatusChanged = { [weak self] status in
+            self?.onWakeStatusChanged?(status)
+        }
+        return manager
+    }()
 
     init(
         discoveryService: LGDiscoveryService,
@@ -91,6 +144,7 @@ final class LGWebOSController: TVController {
     deinit {
         pathMonitor.cancel()
         reconnectTask?.cancel()
+        immediateReconnectTask?.cancel()
         postConnectHydrationTask?.cancel()
         buttonTransportWarmupTask?.cancel()
         silentKeepAliveTask?.cancel()
@@ -109,6 +163,8 @@ final class LGWebOSController: TVController {
 
     func startDiscovery() {
         applyTransition(.beginScan)
+        discoveryScanStartedAt = Date()
+        hasRecordedDiscoveryDurationForCurrentScan = false
         discoveryService.start()
     }
 
@@ -117,107 +173,131 @@ final class LGWebOSController: TVController {
     }
 
     func connect(to device: TVDevice, asReconnection: Bool = false) async throws {
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        postConnectHydrationTask?.cancel()
-        postConnectHydrationTask = nil
-        buttonTransportWarmupTask?.cancel()
-        buttonTransportWarmupTask = nil
-        silentKeepAliveTask?.cancel()
-        silentKeepAliveTask = nil
-        silentKeepAliveFailureCount = 0
-        buttonTransportMode = .ssapSendButton
-        currentServiceNames.removeAll()
-        appNameCacheByID.removeAll()
-        appNameCacheUpdatedAt = nil
-        unsupportedNowPlayingURIs.removeAll()
-        lastNowPlayingProbeSummary = nil
-        appSpecificNowPlayingProbeTimestamps.removeAll()
-        if asReconnection {
-            reconnectAttemptsTotal += 1
-        }
-        let markAutoRecovery = asReconnection && markNextReconnectAsAutoRecovery
-        markNextReconnectAsAutoRecovery = false
-
-        var lastError: Error = TVControllerError.networkFailure("TV connection failed.")
-        let endpoints = connectionEndpoints(for: device)
-
-        for endpoint in endpoints {
-            if asReconnection,
-               endpoint.port != device.port,
-               let probePort = UInt16(exactly: endpoint.port) {
-                let reachable = await probeTCP(
-                    host: device.ip,
-                    port: probePort,
-                    timeout: fallbackEndpointProbeTimeout
-                )
-                if !reachable {
-                    continue
-                }
-            }
-
-            pendingPairDevice = device
+        try await connectionExecutionGate.withPermit {
+            let connectStartedAt = Date()
             if asReconnection {
-                applyTransition(.beginReconnect(device))
+                reconnectTask?.cancel()
+                reconnectTask = nil
             } else {
-                applyTransition(.beginPairing(device))
+                cancelReconnectWork()
+            }
+            postConnectHydrationTask?.cancel()
+            postConnectHydrationTask = nil
+            buttonTransportWarmupTask?.cancel()
+            buttonTransportWarmupTask = nil
+            silentKeepAliveTask?.cancel()
+            silentKeepAliveTask = nil
+            silentKeepAliveFailureCount = 0
+            buttonTransportMode = .ssapSendButton
+            currentServiceNames.removeAll()
+            appNameCacheByID.removeAll()
+            appNameCacheUpdatedAt = nil
+            unsupportedNowPlayingURIs.removeAll()
+            lastNowPlayingProbeSummary = nil
+            appSpecificNowPlayingProbeTimestamps.removeAll()
+            if asReconnection {
+                reconnectAttemptsTotal += 1
+            }
+            let markAutoRecovery = asReconnection && markNextReconnectAsAutoRecovery
+            markNextReconnectAsAutoRecovery = false
+
+            var lastError: Error = TVControllerError.networkFailure("TV connection failed.")
+            let endpoints = connectionEndpoints(for: device)
+
+            for endpoint in endpoints {
+                try Task.checkCancellation()
+
+                if asReconnection,
+                   endpoint.port != device.port,
+                   let probePort = UInt16(exactly: endpoint.port) {
+                    let reachable = await probeTCP(
+                        host: device.ip,
+                        port: probePort,
+                        timeout: fallbackEndpointProbeTimeout
+                    )
+                    if !reachable {
+                        continue
+                    }
+                }
+
+                pendingPairDevice = device
+                if asReconnection {
+                    applyTransition(.beginReconnect(device))
+                } else {
+                    applyTransition(.beginPairing(device))
+                }
+
+                do {
+                    try Task.checkCancellation()
+                    try socketClient.connect(
+                        host: device.ip,
+                        port: endpoint.port,
+                        secure: endpoint.secure
+                    )
+                    try await pair(
+                        timeout: registrationTimeout(for: device, asReconnection: asReconnection)
+                    )
+
+                    var connected = device
+                    connected.port = endpoint.port
+                    connected.lastConnectedAt = Date()
+
+                    knownDevicesStore.markConnected(connected)
+                    knownDevices = knownDevicesStore.loadDevices()
+                    onKnownDevicesChanged?(knownDevices)
+
+                    if let persisted = knownDevices.first(where: { $0.id == connected.id }) {
+                        connected = persisted
+                    }
+                    currentDevice = connected
+                    wakeManager.recordSeenDevice(connected)
+                    refreshWidgetCommandContext(for: connected)
+                    pendingPairDevice = nil
+                    reconnectAttemptCount = 0
+                    markSessionHealthy()
+                    if markAutoRecovery {
+                        lastAutoRecoveryAt = Date()
+                    }
+
+                    applyTransition(.didConnect(connected))
+                    recordConnectionDuration(
+                        startedAt: connectStartedAt,
+                        succeeded: true,
+                        asReconnection: asReconnection,
+                        endpointPort: endpoint.port
+                    )
+                    startPostConnectOptimization(for: connected)
+                    startSilentKeepAliveLoop()
+                    return
+                } catch {
+                    if Self.isCancellation(error) {
+                        throw error
+                    }
+                    lastError = error
+                    recordCommandError(error, command: nil)
+                    socketClient.disconnect(emitEvent: false)
+                    guard shouldTryNextEndpoint(after: error) else { break }
+                }
             }
 
-            do {
-                try socketClient.connect(
-                    host: device.ip,
-                    port: endpoint.port,
-                    secure: endpoint.secure
-                )
-                try await pair(
-                    timeout: asReconnection ? reconnectRegistrationTimeout : pairingRegistrationTimeout
-                )
-
-                var connected = device
-                connected.port = endpoint.port
-                connected.lastConnectedAt = Date()
-
-                knownDevicesStore.markConnected(connected)
-                knownDevices = knownDevicesStore.loadDevices()
-                onKnownDevicesChanged?(knownDevices)
-
-                if let persisted = knownDevices.first(where: { $0.id == connected.id }) {
-                    connected = persisted
-                }
-                currentDevice = connected
-                refreshWidgetCommandContext(for: connected)
-                pendingPairDevice = nil
-                reconnectAttemptCount = 0
-                if markAutoRecovery {
-                    lastAutoRecoveryAt = Date()
-                }
-
-                applyTransition(.didConnect(connected))
-                startPostConnectOptimization(for: connected)
-                startSilentKeepAliveLoop()
-                return
-            } catch {
-                if Self.isCancellation(error) {
-                    throw error
-                }
-                lastError = error
-                recordCommandError(error, command: nil)
-                socketClient.disconnect(emitEvent: false)
-                guard shouldTryNextEndpoint(after: error) else { break }
+            if Self.isCancellation(lastError) {
+                throw lastError
             }
-        }
 
-        if Self.isCancellation(lastError) {
+            recordConnectionDuration(
+                startedAt: connectStartedAt,
+                succeeded: false,
+                asReconnection: asReconnection,
+                endpointPort: nil
+            )
+            let message = lastError.userFacingMessage
+            applyTransition(.fail(message))
+
+            if asReconnection || currentDevice != nil {
+                scheduleReconnectWithBackoff()
+            }
             throw lastError
         }
-
-        let message = lastError.userFacingMessage
-        applyTransition(.fail(message))
-
-        if asReconnection || currentDevice != nil {
-            scheduleReconnectWithBackoff()
-        }
-        throw lastError
     }
 
     func connectUsingManualIP(_ ip: String) async throws {
@@ -242,30 +322,37 @@ final class LGWebOSController: TVController {
             throw TVControllerError.noDeviceSelected
         }
 
-        let keyName = keychainKey(for: device)
-        let existingKey = try keychain.string(for: keyName)
+        let existingClientKey = storedClientKey(for: device)?.value
+        let initialTimeout = effectivePairingTimeout(
+            requested: timeout,
+            hasClientKey: existingClientKey != nil
+        )
 
         do {
             let newClientKey = try await socketClient.register(
-                existingClientKey: existingKey,
-                timeout: timeout
+                existingClientKey: existingClientKey,
+                timeout: initialTimeout
             )
             if !newClientKey.isEmpty {
-                try keychain.set(newClientKey, for: keyName)
+                persistClientKey(newClientKey, for: device)
             }
         } catch {
-            guard shouldRetryPairingWithoutClientKey(after: error), existingKey != nil else {
+            guard shouldRetryPairingWithoutClientKey(after: error), existingClientKey != nil else {
                 throw TVControllerError.pairingFailed(error.userFacingMessage)
             }
 
-            try? keychain.removeValue(for: keyName)
+            clearStoredClientKeys(for: device)
+            let fallbackTimeout = effectivePairingTimeout(
+                requested: timeout,
+                hasClientKey: false
+            )
             do {
                 let newClientKey = try await socketClient.register(
                     existingClientKey: nil,
-                    timeout: timeout
+                    timeout: fallbackTimeout
                 )
                 if !newClientKey.isEmpty {
-                    try keychain.set(newClientKey, for: keyName)
+                    persistClientKey(newClientKey, for: device)
                 }
             } catch {
                 throw TVControllerError.pairingFailed(error.userFacingMessage)
@@ -274,8 +361,8 @@ final class LGWebOSController: TVController {
     }
 
     func disconnect() {
-        reconnectTask?.cancel()
-        reconnectTask = nil
+        wakeManager.cancelWake()
+        cancelReconnectWork()
         postConnectHydrationTask?.cancel()
         postConnectHydrationTask = nil
         buttonTransportWarmupTask?.cancel()
@@ -296,11 +383,35 @@ final class LGWebOSController: TVController {
         appSpecificNowPlayingProbeTimestamps.removeAll()
         currentDevice = nil
         pendingPairDevice = nil
+        lastSessionHealthyAt = .distantPast
+        lastSessionHealthProbeAt = .distantPast
         applyTransition(.disconnect)
 
         Task {
             await commandLimiter.reset()
         }
+    }
+
+    func sendPointerDelta(dx: Double, dy: Double, inputTimestamp: TimeInterval) {
+        guard currentDevice != nil else { return }
+        guard abs(dx) > 0.0001 || abs(dy) > 0.0001 else { return }
+
+        lastCommandDispatchAt = Date()
+        socketClient.enqueuePointerMove(
+            dx: dx,
+            dy: dy,
+            inputTimestamp: inputTimestamp
+        )
+    }
+
+    func sendPointerClick() async throws {
+        guard let connectedDevice = currentDevice else {
+            throw TVControllerError.notConnected
+        }
+        lastCommandDispatchAt = Date()
+        try await ensureFreshSessionForIdleCommand(using: connectedDevice)
+        try await socketClient.sendPointerClick()
+        markSessionHealthy()
     }
 
     func send(command: TVCommand) async throws {
@@ -309,6 +420,8 @@ final class LGWebOSController: TVController {
 
         try await commandExecutionGate.withPermit {
             do {
+                try Task.checkCancellation()
+
                 if case .powerOn = command {
                     try await powerOnViaWakeOnLAN()
                     recordCommandLatency(command: command, startedAt: startedAt, success: true, error: nil)
@@ -319,21 +432,29 @@ final class LGWebOSController: TVController {
                     throw TVControllerError.notConnected
                 }
 
+                try await ensureFreshSessionForIdleCommand(using: connectedDevice)
+
                 if let requiredCapability = capability(for: command),
-                   !connectedDevice.capabilities.contains(requiredCapability) {
+                   !connectedDevice.capabilities.contains(requiredCapability),
+                   !isSoftCapabilityCommand(command) {
                     throw TVControllerError.commandUnsupported
                 }
 
                 await commandLimiter.waitIfNeeded(for: command)
+                try Task.checkCancellation()
                 do {
                     try await sendCommand(command)
+                    markSessionHealthy()
                     recordCommandLatency(command: command, startedAt: startedAt, success: true, error: nil)
                     return
                 } catch {
                     if shouldRetryCommand(command: command, after: error) {
                         do {
+                            try Task.checkCancellation()
                             try await recoverConnectionForCommandRetry(using: connectedDevice)
+                            try Task.checkCancellation()
                             try await sendCommand(command)
+                            markSessionHealthy()
                             recordCommandLatency(command: command, startedAt: startedAt, success: true, error: nil)
                             return
                         } catch {
@@ -1121,12 +1242,13 @@ final class LGWebOSController: TVController {
                 uri: LGWebOSURI.getServiceList,
                 timeout: pingTimeout
             )
+            markSessionHealthy()
             return true
         } catch {
             pingFailureCount += 1
             recordCommandError(error, command: nil)
-            if isTransientConnectionError(error) {
-                scheduleReconnectWithBackoff()
+            if isTransientConnectionError(error), let device = currentDevice {
+                triggerTransportRecovery(using: device, reason: "ping_failed")
             }
             return false
         }
@@ -1136,6 +1258,19 @@ final class LGWebOSController: TVController {
         let device = currentDevice ?? knownDevicesStore.lastConnectedDevice()
         let capabilities = (device?.capabilities ?? [])
             .sorted { $0.rawValue < $1.rawValue }
+        let wakeProfile = device.flatMap { wakeProfileStore.profile(for: $0.id) }
+            ?? knownDevicesStore.lastConnectedDevice().flatMap { wakeProfileStore.profile(for: $0.id) }
+        let wakeTelemetry = TVWakeDiagnosticsSnapshot(
+            capability: wakeProfile?.wakeCapability,
+            confidenceScore: wakeProfile?.wakeConfidenceScore,
+            requiresSetup: wakeProfile?.requiresWakeSetup ?? false,
+            lastSuccessfulWakeAt: wakeProfile?.lastWakeSucceededAt,
+            lastWakeMethod: wakeProfile?.lastSuccessfulWakeMethod,
+            lastReconnectLatencyMs: wakeProfile?.lastReconnectLatencyMs,
+            consecutiveFailures: wakeProfile?.consecutiveWakeFailures ?? 0,
+            lastFailureCategory: wakeProfile?.lastFailureCategory,
+            lastDiagnosticsSummary: device.map { wakeManager.diagnosticsSummary(for: $0.id) } ?? nil
+        )
 
         return TVDiagnosticsSnapshot(
             timestamp: Date(),
@@ -1147,6 +1282,7 @@ final class LGWebOSController: TVController {
             reconnectAttempts: reconnectAttemptsTotal,
             commandRetryCount: commandRetryCount,
             pingFailureCount: pingFailureCount,
+            controlSendTimeoutCount: controlSendTimeoutCount,
             lastAutoRecoveryAt: lastAutoRecoveryAt,
             lastErrorCode: lastCommandError?.code,
             lastErrorMessage: lastCommandError?.message,
@@ -1155,8 +1291,61 @@ final class LGWebOSController: TVController {
             serviceNames: currentServiceNames.sorted(),
             supportedCapabilities: capabilities,
             nowPlayingProbeSummary: lastNowPlayingProbeSummary,
-            commandLatencyTelemetry: buildCommandLatencyTelemetry()
+            commandLatencyTelemetry: buildCommandLatencyTelemetry(),
+            connectionTimingTelemetry: buildConnectionTimingTelemetry(),
+            wakeTelemetry: wakeTelemetry
         )
+    }
+
+    func currentWakeStatus() -> TVWakeUIStatus {
+        wakeManager.currentStatus
+    }
+
+    private func buildConnectionTimingTelemetry() -> TVConnectionTimingTelemetry {
+        let statistics = TVConnectionTimingStatistics.build(from: recentConnectDurationsMs)
+
+        return TVConnectionTimingTelemetry(
+            lastDiscoveryMs: lastDiscoveryDurationMs,
+            lastConnectMs: lastConnectDurationMs,
+            averageConnectMs: statistics.averageMs,
+            lastReconnectMs: lastReconnectDurationMs,
+            connectSampleCount: statistics.sampleCount,
+            p50ConnectMs: statistics.p50Ms,
+            p95ConnectMs: statistics.p95Ms
+        )
+    }
+
+    private func recordConnectionDuration(
+        startedAt: Date,
+        succeeded: Bool,
+        asReconnection: Bool,
+        endpointPort: Int?
+    ) {
+        let elapsedMs = Self.elapsedMilliseconds(since: startedAt)
+        let mode = asReconnection ? "reconnect" : "connect"
+        let outcome = succeeded ? "success" : "failure"
+        let endpointText = endpointPort.map(String.init) ?? "n/a"
+
+        telemetryLogger.log(
+            "connect_ms=\(elapsedMs, privacy: .public) mode=\(mode, privacy: .public) outcome=\(outcome, privacy: .public) endpoint_port=\(endpointText, privacy: .public)"
+        )
+
+        guard succeeded else { return }
+
+        if asReconnection {
+            lastReconnectDurationMs = elapsedMs
+        } else {
+            lastConnectDurationMs = elapsedMs
+        }
+
+        recentConnectDurationsMs.append(elapsedMs)
+        if recentConnectDurationsMs.count > connectDurationWindowSize {
+            recentConnectDurationsMs.removeFirst(recentConnectDurationsMs.count - connectDurationWindowSize)
+        }
+    }
+
+    private static func elapsedMilliseconds(since date: Date) -> Int {
+        max(0, Int((Date().timeIntervalSince(date) * 1000).rounded()))
     }
 
     func sendCommand(_ command: TVCommand) async throws {
@@ -1177,6 +1366,12 @@ final class LGWebOSController: TVController {
             _ = try await sendButton("HOME")
         case .menu:
             _ = try await sendButton("MENU")
+        case .search:
+            do {
+                _ = try await sendButton("SEARCH")
+            } catch {
+                _ = try await sendButton("MENU")
+            }
         case .volumeUp:
             _ = try await socketClient.request(
                 uri: LGWebOSURI.volumeUp,
@@ -1231,22 +1426,161 @@ final class LGWebOSController: TVController {
     }
 
     func reconnectToLastDeviceIfPossible() async {
-        if stateMachine.state.isConnected {
+        if stateMachine.state.isConnected || isConnectionStateInFlight {
+            return
+        }
+
+        if let immediateReconnectTask {
+            await immediateReconnectTask.value
+            return
+        }
+
+        if reconnectTask != nil {
             return
         }
 
         let candidate = currentDevice ?? knownDevicesStore.lastConnectedDevice()
         guard let candidate else { return }
 
-        do {
-            markNextReconnectAsAutoRecovery = true
-            try await connect(to: candidate, asReconnection: true)
-        } catch {
-            if Self.isCancellation(error) {
-                return
-            }
-            applyTransition(.fail(error.userFacingMessage))
+        let shouldStartReconnect = immediateReconnectPolicy.beginRequest(
+            now: Date(),
+            hasInFlightTask: immediateReconnectTask != nil,
+            hasScheduledReconnect: reconnectTask != nil,
+            isConnected: stateMachine.state.isConnected,
+            isConnectionStateInFlight: isConnectionStateInFlight
+        )
+        guard shouldStartReconnect else {
+            return
         }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.immediateReconnectTask = nil }
+
+            do {
+                self.markNextReconnectAsAutoRecovery = true
+                try await self.connect(to: candidate, asReconnection: true)
+            } catch {
+                if Self.isCancellation(error) {
+                    return
+                }
+                self.applyTransition(.fail(error.userFacingMessage))
+            }
+        }
+        immediateReconnectTask = task
+        await task.value
+    }
+
+    func reconcileSessionHealthIfNeeded() async {
+        guard isNetworkReachable else { return }
+
+        if !stateMachine.state.isConnected {
+            await reconnectToLastDeviceIfPossible()
+            return
+        }
+
+        guard let device = currentDevice ?? knownDevicesStore.lastConnectedDevice() else {
+            return
+        }
+
+        let now = Date()
+        guard now.timeIntervalSince(lastSessionHealthProbeAt) >= sessionHealthProbeCooldown else {
+            return
+        }
+        lastSessionHealthProbeAt = now
+
+        let transportHealthy = await socketClient.sendPing(timeout: idleCommandPreflightPingTimeout)
+        if transportHealthy {
+            markSessionHealthy(at: now)
+            return
+        }
+
+        triggerTransportRecovery(using: device, reason: "session_reconcile")
+        if let task = immediateReconnectTask {
+            await task.value
+        }
+    }
+
+    private func reconnectWakeSession(using candidate: TVDevice?) async {
+        if let candidate {
+            do {
+                markNextReconnectAsAutoRecovery = true
+                try await connect(to: candidate, asReconnection: true)
+            } catch {
+                if Self.isCancellation(error) {
+                    return
+                }
+            }
+            return
+        }
+
+        await reconnectToLastDeviceIfPossible()
+    }
+
+    private func rediscoverWakeCandidate(
+        for profile: TVWakeProfile,
+        timeout: TimeInterval = 3.5
+    ) async -> TVDevice? {
+        let discovery = LGDiscoveryService()
+        var latestDevices: [TVDevice] = []
+        discovery.onDevicesChanged = { devices in
+            latestDevices = devices
+        }
+
+        discovery.start()
+        defer { discovery.stop() }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline, !Task.isCancelled {
+            if let bestMatch = bestWakeRediscoveryMatch(for: profile, in: latestDevices) {
+                let normalized = normalizedWakeRediscoveryCandidate(bestMatch, profile: profile)
+                wakeProfileStore.upsert(from: normalized, network: TVLocalIPv4Resolver.current())
+                return normalized
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+
+        return nil
+    }
+
+    private func bestWakeRediscoveryMatch(
+        for profile: TVWakeProfile,
+        in devices: [TVDevice]
+    ) -> TVDevice? {
+        if let exactID = devices.first(where: { $0.id == profile.deviceID }) {
+            return exactID
+        }
+
+        if let lastKnownIP = profile.lastKnownIP,
+           let exactIP = devices.first(where: { $0.ip == lastKnownIP }) {
+            return exactIP
+        }
+
+        let nameMatches = devices.filter {
+            $0.name.caseInsensitiveCompare(profile.displayName) == .orderedSame
+        }
+        if nameMatches.count == 1 {
+            return nameMatches.first
+        }
+
+        return nil
+    }
+
+    private func normalizedWakeRediscoveryCandidate(
+        _ candidate: TVDevice,
+        profile: TVWakeProfile
+    ) -> TVDevice {
+        TVDevice(
+            id: profile.deviceID,
+            name: candidate.name,
+            ip: candidate.ip,
+            manufacturer: candidate.manufacturer,
+            model: candidate.model,
+            capabilities: candidate.capabilities,
+            port: candidate.port,
+            lastConnectedAt: candidate.lastConnectedAt,
+            wakeMACAddress: profile.macAddress ?? candidate.wakeMACAddress
+        )
     }
 
     private func sendButton(_ name: String) async throws -> [String: Any] {
@@ -1283,6 +1617,15 @@ final class LGWebOSController: TVController {
             knownDevices = knownDevicesStore.loadDevices()
             onKnownDevicesChanged?(knownDevices)
 
+            if !devices.isEmpty,
+               !hasRecordedDiscoveryDurationForCurrentScan,
+               let discoveryScanStartedAt {
+                hasRecordedDiscoveryDurationForCurrentScan = true
+                let elapsedMs = Self.elapsedMilliseconds(since: discoveryScanStartedAt)
+                lastDiscoveryDurationMs = elapsedMs
+                telemetryLogger.log("discovery_ms=\(elapsedMs, privacy: .public) device_count=\(devices.count, privacy: .public)")
+            }
+
             if !stateMachine.state.isConnected {
                 applyTransition(.foundDevices(devices.count))
             }
@@ -1295,6 +1638,19 @@ final class LGWebOSController: TVController {
         socketClient.onPairingPrompt = { [weak self] in
             guard let self, let pairingDevice = self.pendingPairDevice else { return }
             self.applyTransition(.beginPairing(pairingDevice))
+        }
+
+        socketClient.onPointerMetrics = { [weak self] metrics in
+            self?.onPointerTransportMetrics?(metrics)
+        }
+
+        socketClient.onControlSendTimeout = { [weak self] in
+            guard let self else { return }
+            self.controlSendTimeoutCount += 1
+            guard let device = self.currentDevice ?? self.knownDevicesStore.lastConnectedDevice() else {
+                return
+            }
+            self.triggerTransportRecovery(using: device, reason: "control_send_timeout")
         }
 
         socketClient.onDisconnected = { [weak self] reason in
@@ -1336,14 +1692,13 @@ final class LGWebOSController: TVController {
         let becameReachable = isSatisfied && !isNetworkReachable
         isNetworkReachable = isSatisfied
         if !isSatisfied {
-            reconnectTask?.cancel()
-            reconnectTask = nil
+            cancelReconnectWork()
             return
         }
         if becameReachable {
             reconnectAttemptCount = 0
             Task { [weak self] in
-                await self?.reconnectToLastDeviceIfPossible()
+                await self?.reconcileSessionHealthIfNeeded()
             }
         }
     }
@@ -1368,6 +1723,8 @@ final class LGWebOSController: TVController {
     private func scheduleReconnect(after seconds: TimeInterval) {
         guard isNetworkReachable else { return }
         guard !stateMachine.state.isConnected else { return }
+        guard !isConnectionStateInFlight else { return }
+        guard immediateReconnectTask == nil else { return }
         guard let reconnectCandidate = currentDevice ?? knownDevicesStore.lastConnectedDevice() else {
             return
         }
@@ -1392,6 +1749,7 @@ final class LGWebOSController: TVController {
     private func recoverConnectionForCommandRetry(using device: TVDevice) async throws {
         commandRetryCount += 1
         markNextReconnectAsAutoRecovery = true
+        cancelReconnectWork()
         postConnectHydrationTask?.cancel()
         postConnectHydrationTask = nil
         buttonTransportWarmupTask?.cancel()
@@ -1403,6 +1761,22 @@ final class LGWebOSController: TVController {
         buttonTransportMode = .ssapSendButton
         currentServiceNames.removeAll()
         try await connect(to: device, asReconnection: true)
+    }
+
+    private func ensureFreshSessionForIdleCommand(using device: TVDevice) async throws {
+        guard currentDevice != nil else { return }
+        let idleDuration = Date().timeIntervalSince(lastSessionHealthyAt)
+        guard idleDuration >= idleCommandPreflightThreshold else { return }
+
+        let pingHealthy = await socketClient.sendPing(timeout: idleCommandPreflightPingTimeout)
+        if pingHealthy {
+            markSessionHealthy()
+            return
+        }
+
+        markNextReconnectAsAutoRecovery = true
+        reconnectAttemptCount = 0
+        try await recoverConnectionForCommandRetry(using: device)
     }
 
     private func startSilentKeepAliveLoop() {
@@ -1422,27 +1796,92 @@ final class LGWebOSController: TVController {
                     continue
                 }
 
-                // Skip keepalive right after active user input to avoid unnecessary traffic.
-                if Date().timeIntervalSince(self.lastCommandDispatchAt) < self.silentKeepAliveCommandGracePeriod {
+                let isHealthy = await self.socketClient.sendPing(timeout: self.silentKeepAliveTimeout)
+                if isHealthy {
+                    self.markSessionHealthy()
                     continue
                 }
 
-                let isHealthy = await self.socketClient.sendPing(timeout: self.silentKeepAliveTimeout)
-                if isHealthy {
+                let recoveryProbeHealthy = await self.runSilentKeepAliveRecoveryProbe()
+                if recoveryProbeHealthy {
                     self.silentKeepAliveFailureCount = 0
                     continue
                 }
 
                 self.silentKeepAliveFailureCount += 1
-                guard self.silentKeepAliveFailureCount >= 2 else { continue }
+                guard self.silentKeepAliveFailureCount >= self.silentKeepAliveFailureThreshold else { continue }
 
-                self.silentKeepAliveFailureCount = 0
-                self.markNextReconnectAsAutoRecovery = true
-                self.reconnectAttemptCount = 0
-                self.socketClient.disconnect(emitEvent: false)
-                self.scheduleReconnectWithBackoff()
+                guard let device = self.currentDevice else { continue }
+                self.triggerTransportRecovery(using: device, reason: "silent_keepalive_failed")
             }
         }
+    }
+
+    private func runSilentKeepAliveRecoveryProbe() async -> Bool {
+        guard stateMachine.state.isConnected, currentDevice != nil else { return false }
+        do {
+            _ = try await socketClient.request(
+                uri: LGWebOSURI.getForegroundAppInfo,
+                timeout: silentKeepAliveRecoveryProbeTimeout
+            )
+            markSessionHealthy()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func markSessionHealthy(at date: Date = Date()) {
+        lastSessionHealthyAt = date
+        lastSessionHealthProbeAt = date
+        silentKeepAliveFailureCount = 0
+    }
+
+    private func triggerTransportRecovery(using device: TVDevice, reason: String) {
+        guard isNetworkReachable else { return }
+
+        let allowed = immediateReconnectPolicy.beginForcedRequest(
+            now: Date(),
+            hasInFlightTask: immediateReconnectTask != nil,
+            hasScheduledReconnect: reconnectTask != nil,
+            isConnectionStateInFlight: isConnectionStateInFlight
+        )
+        guard allowed else { return }
+
+        telemetryLogger.log(
+            "transport_recovery reason=\(reason, privacy: .public) device=\(device.name, privacy: .public)"
+        )
+
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        postConnectHydrationTask?.cancel()
+        postConnectHydrationTask = nil
+        buttonTransportWarmupTask?.cancel()
+        buttonTransportWarmupTask = nil
+        silentKeepAliveTask?.cancel()
+        silentKeepAliveTask = nil
+        silentKeepAliveFailureCount = 0
+        reconnectAttemptCount = 0
+        markNextReconnectAsAutoRecovery = true
+        buttonTransportMode = .ssapSendButton
+        currentServiceNames.removeAll()
+        socketClient.disconnect(emitEvent: false)
+        applyTransition(.beginReconnect(device))
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.immediateReconnectTask = nil }
+
+            do {
+                try await self.connect(to: device, asReconnection: true)
+            } catch {
+                if Self.isCancellation(error) {
+                    return
+                }
+                self.applyTransition(.fail(error.userFacingMessage))
+            }
+        }
+        immediateReconnectTask = task
     }
 
     private func startPostConnectOptimization(for device: TVDevice) {
@@ -1462,6 +1901,7 @@ final class LGWebOSController: TVController {
             self.knownDevicesStore.markConnected(normalizedHydrated)
             self.knownDevices = self.knownDevicesStore.loadDevices()
             self.onKnownDevicesChanged?(self.knownDevices)
+            self.wakeManager.recordSeenDevice(normalizedHydrated)
             self.refreshWidgetCommandContext(for: normalizedHydrated)
 
             if self.stateMachine.state.isConnected {
@@ -1472,14 +1912,13 @@ final class LGWebOSController: TVController {
         buttonTransportWarmupTask?.cancel()
         buttonTransportWarmupTask = Task { [weak self] in
             guard let self else { return }
+            // Prewarm pointer transport for cursor mode, but keep directional button
+            // commands on SSAP by default. SSAP acknowledgements provide better
+            // reliability/error detection than pointer fire-and-forget.
             do {
                 try await self.socketClient.prewarmPointerSocket()
-                guard !Task.isCancelled else { return }
-                guard self.currentDevice?.id == device.id else { return }
-                self.buttonTransportMode = .pointerSocket
             } catch {
-                guard self.currentDevice?.id == device.id else { return }
-                self.buttonTransportMode = .ssapSendButton
+                // Best-effort only; pointer move path will reconnect lazily if needed.
             }
         }
     }
@@ -1527,6 +1966,7 @@ final class LGWebOSController: TVController {
 
     private func applyTransition(_ event: TVConnectionEvent) {
         let state = stateMachine.transition(event)
+        wakeManager.handleConnectionStateChanged(state)
         onStateChanged?(state)
     }
 
@@ -1629,6 +2069,7 @@ final class LGWebOSController: TVController {
             || message == "canceled"
             || message.contains("cancelled")
             || message.contains("canceled")
+            || message.contains("pairing ended before completion")
     }
 
     private func shouldFallbackToPointerButton(after error: Error) -> Bool {
@@ -1738,9 +2179,19 @@ final class LGWebOSController: TVController {
 
     private func shouldMarkCapabilityUnsupported(command: TVCommand, after error: Error) -> Bool {
         guard isUnsupportedMethodError(error) else { return false }
+        guard !isSoftCapabilityCommand(command) else { return false }
         guard let capability = capability(for: command) else { return false }
         guard currentDevice?.capabilities.contains(capability) == true else { return false }
         return true
+    }
+
+    private func isSoftCapabilityCommand(_ command: TVCommand) -> Bool {
+        switch command {
+        case .volumeUp, .volumeDown, .setVolume, .mute:
+            return true
+        default:
+            return false
+        }
     }
 
     private func isUnsupportedMethodError(_ error: Error) -> Bool {
@@ -1755,7 +2206,7 @@ final class LGWebOSController: TVController {
 
     private func capability(for command: TVCommand) -> TVCapability? {
         switch command {
-        case .up, .down, .left, .right, .select, .menu:
+        case .up, .down, .left, .right, .select, .menu, .search:
             return .dpad
         case .back:
             return .back
@@ -1846,12 +2297,86 @@ final class LGWebOSController: TVController {
         return (host, url.port ?? defaultPort)
     }
 
-    private func keychainKey(for device: TVDevice) -> String {
-        "lg.webos.clientKey.\(device.id.lowercased())"
+    private func keychainKeys(for device: TVDevice) -> [String] {
+        var keys: [String] = []
+
+        let normalizedID = device.id
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if !normalizedID.isEmpty {
+            keys.append("lg.webos.clientKey.\(normalizedID)")
+        }
+
+        let normalizedHost = device.ip
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if !normalizedHost.isEmpty {
+            keys.append("lg.webos.clientKey.ip.\(normalizedHost)")
+            keys.append("lg.webos.clientKey.lg-\(normalizedHost)")
+        }
+
+        var deduped: [String] = []
+        var seen = Set<String>()
+        for key in keys where seen.insert(key).inserted {
+            deduped.append(key)
+        }
+        return deduped
+    }
+
+    private func storedClientKey(for device: TVDevice) -> (key: String, value: String)? {
+        for key in keychainKeys(for: device) {
+            if let value = try? keychain.string(for: key), !value.isEmpty {
+                return (key, value)
+            }
+        }
+        return nil
+    }
+
+    private func persistClientKey(_ clientKey: String, for device: TVDevice) {
+        guard !clientKey.isEmpty else { return }
+        for key in keychainKeys(for: device) {
+            try? keychain.set(clientKey, for: key)
+        }
+    }
+
+    private func clearStoredClientKeys(for device: TVDevice) {
+        for key in keychainKeys(for: device) {
+            try? keychain.removeValue(for: key)
+        }
+    }
+
+    private func registrationTimeout(for device: TVDevice, asReconnection: Bool) -> TimeInterval {
+        guard asReconnection else { return pairingRegistrationTimeout }
+        let hasStoredKey = storedClientKey(for: device) != nil
+        if hasStoredKey {
+            return reconnectRegistrationTimeout
+        }
+        return reconnectRegistrationTimeoutWithoutClientKey
+    }
+
+    private func effectivePairingTimeout(requested timeout: TimeInterval, hasClientKey: Bool) -> TimeInterval {
+        guard hasClientKey else { return max(timeout, pairingRegistrationTimeout) }
+        return timeout
+    }
+
+    private func cancelReconnectWork() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        immediateReconnectTask?.cancel()
+        immediateReconnectTask = nil
+    }
+
+    private var isConnectionStateInFlight: Bool {
+        switch stateMachine.state {
+        case .pairing, .reconnecting:
+            return true
+        default:
+            return false
+        }
     }
 
     private func refreshWidgetCommandContext(for device: TVDevice) {
-        let clientKey = (try? keychain.string(for: keychainKey(for: device))) ?? nil
+        let clientKey = storedClientKey(for: device)?.value
         guard let clientKey, !clientKey.isEmpty else {
             return
         }
@@ -1874,22 +2399,7 @@ final class LGWebOSController: TVController {
         guard let preferredDevice else {
             throw TVControllerError.noDeviceSelected
         }
-
-        let wakeMAC = preferredDevice.wakeMACAddress
-            ?? knownDevices.first(where: { $0.id == preferredDevice.id })?.wakeMACAddress
-            ?? lastKnown?.wakeMACAddress
-
-        guard
-            let rawMAC = wakeMAC,
-            let normalizedMAC = WakeOnLANService.normalizedMACAddress(rawMAC)
-        else {
-            throw TVControllerError.invalidWakeMACAddress
-        }
-
-        try await WakeOnLANService.sendMagicPacket(
-            macAddress: normalizedMAC,
-            preferredHost: preferredDevice.ip
-        )
+        try await wakeManager.wake(device: preferredDevice)
     }
 
     func updateWakeMACAddress(_ macAddress: String?, for deviceID: String?) throws {
@@ -1915,6 +2425,7 @@ final class LGWebOSController: TVController {
         knownDevicesStore.saveDevices(devices)
         knownDevices = knownDevicesStore.loadDevices()
         onKnownDevicesChanged?(knownDevices)
+        wakeManager.updateWakeMACAddress(normalized, for: targetID, displayName: devices[index].name)
 
         if currentDevice?.id == targetID {
             currentDevice?.wakeMACAddress = normalized
@@ -3490,6 +4001,41 @@ private actor CommandExecutionGate {
 
         let next = waiters.removeFirst()
         next.resume()
+    }
+}
+
+struct ImmediateReconnectPolicy {
+    let cooldown: TimeInterval
+    private(set) var lastRequestAt = Date.distantPast
+
+    mutating func beginRequest(
+        now: Date,
+        hasInFlightTask: Bool,
+        hasScheduledReconnect: Bool,
+        isConnected: Bool,
+        isConnectionStateInFlight: Bool
+    ) -> Bool {
+        guard !hasInFlightTask else { return false }
+        guard !hasScheduledReconnect else { return false }
+        guard !isConnected else { return false }
+        guard !isConnectionStateInFlight else { return false }
+        guard now.timeIntervalSince(lastRequestAt) >= cooldown else { return false }
+        lastRequestAt = now
+        return true
+    }
+
+    mutating func beginForcedRequest(
+        now: Date,
+        hasInFlightTask: Bool,
+        hasScheduledReconnect: Bool,
+        isConnectionStateInFlight: Bool
+    ) -> Bool {
+        guard !hasInFlightTask else { return false }
+        guard !hasScheduledReconnect else { return false }
+        guard !isConnectionStateInFlight else { return false }
+        guard now.timeIntervalSince(lastRequestAt) >= cooldown else { return false }
+        lastRequestAt = now
+        return true
     }
 }
 
